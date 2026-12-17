@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Constant Use",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "List the values passed to a function parameter",
+  "longdescription": "Lists every value that reaches a parameter of a function or an import at every call site, as a Markdown report with an optional CSV or JSON table and optional tags and comments at the call sites. It is the Binary Ninja counterpart of Ghidra's ShowConstantUse script.\n\n## Features\n\n- Any parameter of a function, a thunk or an import (an IAT entry or an extern symbol), or a variable read at a High Level IL line.\n- Values are followed backwards through MLIL SSA copies, phi joins and zero or sign extensions to the calling function's own parameter, and from there up through wrapper functions (3 levels by default, up to 16). Calls through thunks are listed at the thunk's callers, and a thunk target also lists the calls of its destination.\n- Value sets, excluded values, signed and unsigned ranges and lookup tables from Binary Ninja's possible-value analysis are kept as sets and ranges. At each variable use its possible values come first: a constant or finite set there is the answer, and excluded values or ranges there remove the constants they rule out. Stack addresses, return values of other calls, import addresses and loads from read-only or writable data are named.\n- Every value that is not traced carries a reason: wrapper level limit, no direct callers, recursion, too few arguments at the call, a jump rather than a call, aliased memory, entry value of a register that is not a parameter, unknown expression, budget or analysis error.\n- Values are shown as hex, signed decimal, character, enumeration member or flag combination (from the parameter type), the string at a pointer and the symbol name.\n- The report lists the distinct values with the number of call sites that pass each and the callers, every call site by address and the untraced rows grouped by reason.\n\n## Usage\n\nUse the commands in `Plugins > Constant Use`: Values Passed to This Function... (the current function), Values Passed at Call or Import... (the callee of the call at the address, or the import or function there), Values of Variable at This Line... (High Level IL) and Remove Tags and Comments. A form asks for the parameter, the wrapper levels, tags, comments and an optional CSV or JSON file. The trace runs in the background with Cancel, and the tags and comments of a run are one undo step. Settings are under `Settings > Constant Use`. Scripts call `run_query` in the plugin's `plugin` module.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
