@@ -8,6 +8,7 @@ row), every trace a ``TraceResult``, and every text escaped.
 
 from __future__ import annotations
 
+import itertools
 import os
 import random
 import time
@@ -18,6 +19,7 @@ from constant_use import bn_adapter as adapter
 from constant_use.core.model import ExprInfo, Fact, ParamInfo, Row, Target, TraceResult
 from constant_use.core.render import ValueContext
 from constant_use.core.trace import trace_parameter, trace_value
+from constant_use.core.values import is_int
 
 ROUNDS = 2000
 CPU_SECONDS = 30.0
@@ -255,3 +257,160 @@ def test_fuzz_prototypes_call_sites_and_lines():
             except Exception:
                 continue  # the command reports it and stops
             assert isinstance(start, adapter.LineStart)
+
+
+class Counted(Hostile):
+    """A :class:`Hostile` that counts how often its ``operands`` are read (in ``reads``)."""
+
+    def __init__(self, fields: dict, raising: dict, reads: list) -> None:
+        super().__init__(fields, raising)
+        self.__dict__["_reads"] = reads
+
+    def __getattr__(self, name):
+        if name == "operands":
+            self.__dict__["_reads"].append(1)
+        return super().__getattr__(name)
+
+
+USE = bn.MediumLevelILOperation.MLIL_VAR_SSA
+USE_FIELD = bn.MediumLevelILOperation.MLIL_VAR_SSA_FIELD
+
+
+def operand_tree(make: Maker, wanted: bn.Variable, reads: list):
+    """A random MLIL SSA operand tree: reads of ``wanted`` (and of other variables), cycles, nested and huge
+    lists, junk operands and attributes that raise."""
+    rng = make.rng
+    pool: list = []
+
+    def node(depth: int):
+        roll = rng.random()
+        if depth and roll < 0.35:
+            var = wanted if rng.random() < 0.8 else make.variable()
+            if rng.random() < 0.7:
+                src = bn.SSAVariable(var, rng.choice((0, 1, 2, 3)))
+            else:
+                src = rng.choice((make.ssa_var(), make.junk()))
+            fields = {"operation": rng.choice((USE, USE_FIELD)), "src": src,
+                      "expr_index": rng.choice((rng.randint(0, 5), make.junk()))}
+            made = Counted(fields, make.raising(("src", "expr_index", "operation")), reads)
+        else:
+            fields = {"operation": rng.choice(OPERATIONS), "expr_index": make.number(),
+                      "operands": Lazy(lambda: children(depth))}
+            made = Counted(fields, make.raising(("operation", "operands")), reads)
+        pool.append(made)
+        return made
+
+    def children(depth: int):
+        choice = rng.random()
+        if choice < 0.05:
+            return make.junk()  # not a list
+        if choice < 0.1 and pool:
+            return [rng.choice(pool), rng.choice(pool)]  # a cycle back into the tree
+        if choice < 0.13:
+            nested: list = [node(depth + 1)]
+            for _ in range(rng.choice((10, 5000))):
+                nested = [nested]  # lists inside lists, deeper than any recursion limit
+            return nested
+        if choice < 0.16:
+            return [node(depth + 1)] * rng.choice((100, 100_000))  # one expression, very many times
+        if depth > 40 and rng.random() < 0.5:
+            return [make.junk(), make.junk()]
+        return [node(depth + 1) if rng.random() < 0.6 else rng.choice((make.junk(), make.ssa_var()))
+                for _ in range(rng.randint(0, 4))]
+
+    return node(0)
+
+
+def test_fuzz_the_operand_walk_of_a_line_over_hostile_trees():
+    rng = random.Random(0x0FE7)
+    make = Maker(rng)
+    function = bn.Function(None, 0x1000, "f")
+    wanted = bn.Variable(function, bn.VariableSourceType.RegisterVariableSourceType, 0, 7)
+    identity = adapter._identity(wanted)
+    found_any = 0
+    with CpuBudget():
+        for _ in range(ROUNDS):
+            reads: list = []
+            tree = operand_tree(make, wanted, reads)
+            found = adapter._use_expressions(tree, identity)
+            assert isinstance(found, list) and len(found) <= adapter.MAX_HLIL_VARS
+            assert len(reads) <= adapter._MAX_OPERAND_NODES  # the walk is capped, whatever the tree
+            marks = set()
+            for expr in found:
+                assert expr.operation in (USE, USE_FIELD) and expr.src.var == wanted
+                assert isinstance(expr.src.version, int)
+                size = adapter._safe(lambda expr=expr: expr.size)
+                offset = adapter._safe(lambda expr=expr: expr.offset) if expr.operation == USE_FIELD else 0
+                marks.add((expr.src.version, expr.operation, size if is_int(size) else None,
+                           offset if is_int(offset) else None))
+            assert len(marks) == len(found)  # each SSA version read in the same way once
+            found_any += bool(found)
+            instruction = Hostile({"function": Hostile({"source_function": make.function()}, {}),
+                                   "address": rng.getrandbits(32), "mlil": tree, "mlils": make.junk()}, {})
+            try:
+                start = adapter.hlil_start(instruction, wanted)
+            except Exception:
+                continue  # the command reports it and stops
+            assert isinstance(start, adapter.LineStart)
+            if found:
+                handles = start.handle.handles if isinstance(start.handle, adapter._Several) else (start.handle,)
+                assert [handle.expr for handle in handles] == found
+    assert found_any > ROUNDS // 10
+
+
+def hostile_llil_function(make: Maker):
+    """``Function.llil_if_available`` of a thunk: one block whose last instruction may be a tail call, or junk."""
+    rng = make.rng
+
+    def instruction():
+        call = make.expression()
+        call.__dict__["_fields"]["operation"] = rng.choice((bn.MediumLevelILOperation.MLIL_TAILCALL,
+                                                             bn.MediumLevelILOperation.MLIL_CALL,
+                                                             rng.choice(OPERATIONS)))
+        fields = {"mlils": rng.choice(([call], [call, make.expression()], make.junk())), "mlil": call,
+                  "address": make.number(), "operation": rng.choice(list(bn.LowLevelILOperation) + [None])}
+        return Hostile(fields, make.raising(fields))
+
+    roll = rng.random()
+    if roll < 0.1:
+        return make.junk()
+    if roll < 0.2:
+        return Hostile({}, {"basic_blocks": rng.choice(ERRORS)("blocks")})
+    block = rng.choice(([instruction() for _ in range(rng.randint(0, 4))], make.junk(),
+                        Hostile({}, {"__getitem__": KeyError("x")})))
+    blocks = rng.choice(([block], [block, block], [], itertools.count(), make.junk()))
+    return Hostile({"basic_blocks": blocks}, {})
+
+
+def test_fuzz_thunk_destinations_over_hostile_llil():
+    rng = random.Random(0x7A11)
+    make = Maker(rng)
+    resolved = 0
+    with CpuBudget():
+        for _ in range(ROUNDS):
+            view = hostile_view(rng)
+            functions = {}
+            for address in (0x1000, 0x1040, 0x1080):
+                func = make.function()
+                fields = func.__dict__["_fields"]
+                fields["start"] = address  # Binary Ninja's functions always have one
+                func.__dict__["_raising"].pop("start", None)
+                fields["is_thunk"] = rng.random() < 0.8
+                fields["llil_if_available"] = Lazy(lambda: hostile_llil_function(make))
+                fields["get_llils_at"] = rng.choice((lambda *a: [], lambda *a: make.junk(),
+                                                     lambda *a: [hostile_llil_function(make)]))
+                fields["get_llil_at"] = lambda *a: None
+                functions[address] = func
+            view._functions.update(functions)
+            callees = rng.choice(([], [rng.choice((0x1040, 0x1080, 2 ** 64 + 5, -8))], [make.junk()],
+                                  itertools.count(0x1000, 0x40)))
+            view.get_callees = lambda addr, func=None, arch=None, callees=callees: callees
+            if rng.random() < 0.1:
+                view.get_callees = lambda *a: (_ for _ in ()).throw(RuntimeError("callees"))
+            destination = adapter.thunk_destination(view, 0x1000)
+            assert destination is None or (isinstance(destination, int) and 0 <= destination < 2 ** 64)
+            resolved += destination is not None
+            view.get_functions_containing = lambda addr, plat=None: [functions[0x1000]]
+            target = adapter.target_at(view, 0x1000)
+            assert target is None or (isinstance(target.key, int) and 0 <= target.key < 2 ** 64)
+    assert resolved > ROUNDS // 20

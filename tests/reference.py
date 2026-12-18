@@ -6,7 +6,8 @@ keys may repeat in the random graphs, so the visiting order decides which
 node of a key is read.  Wrapper parameters are expanded by plain recursion at
 every call, so it shares nothing with the tracer's memo.  It does not model
 use-site constraints (the random graphs have none) and gives up (``None``)
-when the work grows past ``max_work``.
+when the work grows past ``max_work``.  A row is ``joined`` when the argument
+it came from, or a wrapper's argument on its path, had more than one source.
 """
 
 from __future__ import annotations
@@ -114,14 +115,14 @@ class Reference:
 
     def rows(self, key: Any, index: int, depth: int, active: FrozenSet[Any]) -> Tuple[List[Tuple[Any, ...]], int,
                                                                                          int]:
-        """``(rows as (address, path, fact), listed, skipped)``."""
+        """``(rows as (address, path, fact, joined), listed, skipped)``."""
         out: List[Tuple[Any, ...]] = []
         listed = skipped = 0
         try:
             sites = list(self.oracle.call_sites(key))
         except Exception as exc:
             return [(key & (2 ** 64 - 1) if isinstance(key, int) and not isinstance(key, bool) else 0, (),
-                     Fact(KIND_UNTRACED, reason=f"analysis error: {type(exc).__name__} while listing"))], 0, 0
+                     Fact(KIND_UNTRACED, reason=f"analysis error: {type(exc).__name__} while listing"), False)], 0, 0
         for raw in sites:
             listed += 1
             site = _site(raw)
@@ -131,44 +132,53 @@ class Reference:
             try:
                 handle = self.oracle.argument(site.handle, index)
             except Exception as exc:
-                out.append((site.address, (), Fact(KIND_UNTRACED, reason=f"analysis error: {type(exc).__name__}")))
+                out.append((site.address, (), Fact(KIND_UNTRACED, reason=f"analysis error: {type(exc).__name__}"),
+                            False))
                 continue
             if handle is None:
-                out.append((site.address, (), Fact(KIND_UNTRACED, reason="argument not available at this call")))
+                out.append((site.address, (), Fact(KIND_UNTRACED, reason="argument not available at this call"),
+                            False))
                 continue
-            for kind, item in self.walk(handle):
+            items = self.walk(handle)
+            joined = len(items) > 1
+            for kind, item in items:
                 if kind == "fact":
-                    out.append((site.address, (), item))
+                    out.append((site.address, (), item, joined))
                 else:
-                    out.extend(self.expand(site.address, item, depth, active))
+                    out.extend(self.expand(site.address, item, depth, active, joined))
         return out, listed, skipped
 
-    def expand(self, address: int, ref: Tuple[Any, int, tuple], depth: int,
-               active: FrozenSet[Any]) -> List[Tuple[Any, ...]]:
+    def expand(self, address: int, ref: Tuple[Any, int, tuple], depth: int, active: FrozenSet[Any],
+               joined: bool = False) -> List[Tuple[Any, ...]]:
         function, index, transforms = ref
         self.spend()
         if depth >= self.limits.max_depth:
-            return [(address, (), Fact(KIND_UNTRACED, reason="wrapper level limit"))]
+            return [(address, (), Fact(KIND_UNTRACED, reason="wrapper level limit"), joined)]
         if (function, index) in active:
-            return [(address, (), Fact(KIND_UNTRACED, reason="recursion"))]
+            return [(address, (), Fact(KIND_UNTRACED, reason="recursion"), joined)]
         inner, listed, skipped = self.rows(function, index, depth + 1, active | {(function, index)})
         if not inner:
             reason = "no direct callers" if not listed else \
                 "callers listed but unreadable" if skipped == listed else "no value found at the callers"
-            return [(address, (), Fact(KIND_UNTRACED, reason=reason))]
+            return [(address, (), Fact(KIND_UNTRACED, reason=reason), joined)]
         hop = (address, index)
-        return [(where, path + (hop,), transform_fact(fact, transforms)) for where, path, fact in inner]
+        return [(where, path + (hop,), transform_fact(fact, transforms), joined or inner_joined)
+                for where, path, fact, inner_joined in inner]
 
 
-def reference_keys(oracle: Any, target: Any, index: int, limits: Limits) -> Optional[Dict[Key, int]]:
-    """How often each row key occurs in the brute-force trace, or None when it needs too much work."""
+def reference_keys(oracle: Any, target: Any, index: int, limits: Limits,
+                   joined: bool = False) -> Optional[Dict[Any, int]]:
+    """How often each row key occurs in the brute-force trace, or None when it needs too much work.
+
+    With ``joined``, each key ends with the row's ``joined`` mark.
+    """
     reference = Reference(oracle, limits)
     try:
         rows, _listed, _skipped = reference.rows(target, index, 0, frozenset({(target, index)}))
     except TooMuchWork:
         return None
-    counts: Dict[Key, int] = {}
-    for address, path, fact in rows:
-        key = row_key(address, path, fact)
+    counts: Dict[Any, int] = {}
+    for address, path, fact, mark in rows:
+        key = row_key(address, path, fact) + ((mark,) if joined else ())
         counts[key] = counts.get(key, 0) + 1
     return counts

@@ -301,6 +301,38 @@ def test_a_parameter_without_a_function_object_at_a_line():
     assert "Constant Use: Handler arg2" == bn.REPORTS[-1][1]
 
 
+def test_a_folded_parameter_read_counts_wrapper_levels_like_a_plain_one():
+    """``Dispatch(code)`` reads code#0; ``Dispatch(code + 1)`` reads a temporary (High Level IL folded the read).
+    The callers of Handler are wrapper level 1 on both lines."""
+    bn.set_ui(True)
+    graph = ILGraph()
+    handler = graph.function(BASE + 0x1000, "Handler", ("ctx", "code"))
+    code = handler.param_vars[1]
+    plain_call = handler.call(BASE + 0x1040, BASE + 0x9000, [handler.use(handler.param(1), 4)], register=False)
+    temporary = handler.reg("rax", 1)
+    handler.define(temporary, handler.expr("MLIL_ADD", 4, left=handler.use(handler.param(1), 4),
+                                           right=handler.const(1, 4)))
+    folded_call = handler.call(BASE + 0x1050, BASE + 0x9000, [handler.use(temporary, 4)], register=False)
+    function = bn.HighLevelILFunction(handler.func)
+    lines = {"plain": bn.HighLevelILInstruction(function, BASE + 0x1040, [code], plain_call),
+             "folded": bn.HighLevelILInstruction(function, BASE + 0x1050, [code], folded_call)}
+    for number, value in enumerate((3, 7)):
+        main = graph.function(BASE + 0x2000 + number * 0x100, f"Main{value}", ())
+        main.call(main.func.start + 0x10, handler.func.start, [main.const(0), main.const(value, 4)])
+    seen = {}
+    for levels in (0, 1, 3):
+        for kind, line in lines.items():
+            bn.queue_response("get_choice_input", 0)
+            answer(levels=levels)
+            task = plugin.values_at_line(graph.bv, line)
+            seen[(levels, kind)] = [("line" if row.address == line.address else row.address, row.depth, row.fact.kind,
+                                     row.fact.value, row.fact.reason.split(":")[0]) for row in task.outcome.result.rows]
+        assert seen[(levels, "plain")] == seen[(levels, "folded")], levels
+    assert seen[(0, "folded")] == [("line", 0, "untraced", None, "wrapper level limit")]
+    assert seen[(1, "folded")] == [(BASE + 0x2010, 1, "constant", 3, ""), (BASE + 0x2110, 1, "constant", 7, "")]
+    assert bn.REPORTS[-1][1] == "Constant Use: Handler arg2"  # the folded line is labelled as the parameter
+
+
 # --------------------------------------------------------------------------- tasks: busy, cancel, failure
 
 

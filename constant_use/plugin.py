@@ -569,12 +569,15 @@ def values_at_line(bv: Any, instr: Any) -> Optional[TraceTask]:
     except ValueError as exc:
         _notify(str(exc), level="warn")
         return None
-    if start.handle is None:
+    if start.param_index is not None:
+        # A parameter the line's IL does not read (folded by High Level IL): labelled as the function's
+        # parameter, traced from its entry value at the line like any other read, so Wrapper Levels counts
+        # the callers the same way.
         func = bv.get_function_at(start.function_key)
         target = adapter.function_target(func) if func is not None else \
             Target(start.function_key, start.function_name, "function", start.function_key)
         params, _varargs = adapter.prototype(bv, target)
-        index = start.param_index or 0
+        index = start.param_index
         param = params[index] if index < len(params) else adapter.unknown_param(bv, index)
     else:
         target = Target(start.function_key, f"{start.function_name}@{start.address:#x}", "variable", start.address)
@@ -583,7 +586,7 @@ def values_at_line(bv: Any, instr: Any) -> Optional[TraceTask]:
     if answer is None:
         return None
     _param, options, path = answer
-    query = Query(target, param, options, path, start if start.handle is not None else None)
+    query = Query(target, param, options, path, start)
     return _launch(bv, TraceTask(bv, query))  # type: ignore[return-value]
 
 

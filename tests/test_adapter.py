@@ -6,16 +6,21 @@ import binaryninja as bn
 import pytest
 
 from constant_use import bn_adapter as adapter
+from constant_use import plugin
+from constant_use.core.aggregate import overview
 from constant_use.core.errors import AnalysisCancelled
 from constant_use.core.model import (OP_CALL, OP_CONST, OP_COPY, OP_GLOBAL, OP_NOT_IN_SET, OP_PARAM, OP_PHI,
                                      OP_RANGE, OP_SET, OP_STACK, OP_UNKNOWN, Fact, Limits, ParamInfo, Row,
                                      TraceResult)
+from constant_use.core.render import describe_fact
 from constant_use.core.trace import trace_parameter, trace_value
 from ilgraph import BASE, OP, REG, RVT, STACK, ILGraph, kernelbase_shape
 
 PVS = bn.PossibleValueSet
 RO_DATA = BASE + 0x10000
 RW_DATA = BASE + 0x20000
+KERNEL = 0xFFFFFFFF81A00000
+"""The base of a view whose addresses have the top bit set (an x86-64 vmlinux, an arm64 kernelcache)."""
 
 
 def describe(builder, expr):
@@ -443,18 +448,32 @@ def test_hlil_variables_and_start(graph):
     rcx = fb.var("rcx")
     code = fb.param_vars[1]
     use = fb.use(bn.SSAVariable(rcx, 2))
-    call = fb.call(BASE + 0x1040, BASE + 0x9000, [use, fb.use(bn.SSAVariable(rcx, 3)), fb.use(fb.param(1))],
-                   register=False)
+    use3 = fb.use(bn.SSAVariable(rcx, 3))
+    code_use = fb.use(fb.param(1))
+    call = fb.call(BASE + 0x1040, BASE + 0x9000, [use, use3, code_use], register=False)
     hlil = bn.HighLevelILInstruction(bn.HighLevelILFunction(fb.func), BASE + 0x1040, [rcx, code, rcx], call)
     assert adapter.hlil_variables(hlil) == [rcx, code]
+    # the start is the use expressions at the line (their possible values come first), one per SSA version
     start = adapter.hlil_start(hlil, rcx)
     assert isinstance(start.handle, adapter._Several) and start.variable == "rcx" and start.param_index is None
+    assert [handle.expr for handle in start.handle.handles] == [use, use3]
+    assert all(isinstance(handle, adapter._Expr) for handle in start.handle.handles)
+    start = adapter.hlil_start(hlil, code)
+    assert isinstance(start.handle, adapter._Expr) and start.handle.expr is code_use
+    assert start.handle.expr.src == fb.param(1) and start.param_index is None
+    assert call.operation == OP.MLIL_CALL_SSA
+    # without operands to walk, the SSA versions the line reads (Binary Ninja's vars_read) are the start
+    call.raise_on["operands"] = RuntimeError("no operands")
     start = adapter.hlil_start(hlil, code)
     assert isinstance(start.handle, adapter._Var) and start.handle.var == fb.param(1)
-    assert call.operation == OP.MLIL_CALL_SSA
+    start = adapter.hlil_start(hlil, rcx)
+    assert [handle.var for handle in start.handle.handles] == [bn.SSAVariable(rcx, 2), bn.SSAVariable(rcx, 3)]
+    del call.raise_on["operands"]
+    # a parameter the line's IL does not read: its entry value (version 0), labelled with its index
     folded = bn.HighLevelILInstruction(bn.HighLevelILFunction(fb.func), BASE + 0x1050, [code])
     start = adapter.hlil_start(folded, code)
-    assert start.handle is None and start.param_index == 1
+    assert isinstance(start.handle, adapter._Var) and start.handle.var == fb.param(1) and start.param_index == 1
+    assert start.handle.ssa is fb.ssa_function
     with pytest.raises(ValueError, match="not read at"):
         adapter.hlil_start(folded, rcx)
     many = bn.HighLevelILInstruction(bn.HighLevelILFunction(fb.func), 1, [fb.var(f"v{i}") for i in range(100)])
@@ -807,3 +826,267 @@ def test_function_names():
     assert oracle.function_name(BASE + 0x5000) == f"sub_{BASE + 0x5000:x}" and oracle.function_name("x") == "?"
     assert adapter._function_name(object()) == "?" and fb.func.name == "Named"
     assert adapter._identity(object()) is None and adapter._var_name(object()) == "a variable"
+
+
+# --------------------------------------------------------------------------- addresses with the top bit set
+
+
+def kernel_graph():
+    """A view at KERNEL: code, read-only data and writable data, as in an x86-64 vmlinux."""
+    flags = bn.SegmentFlag
+    segments = [bn.Segment(KERNEL, 0x10000, flags.SegmentReadable | flags.SegmentExecutable),
+                bn.Segment(KERNEL + 0x10000, 0x8000, flags.SegmentReadable),
+                bn.Segment(KERNEL + 0x18000, 0x8000, flags.SegmentReadable | flags.SegmentWritable)]
+    return ILGraph(bn.BinaryView(bytes(0x20000), start=KERNEL, segments=segments, filename="vmlinux"))
+
+
+def test_the_fake_reads_constants_and_reads_memory_like_binary_ninja_6():
+    """MLIL constants come back signed (``_get_int``), and ``BinaryView.read`` raises for a negative address."""
+    fb = kernel_graph().function(KERNEL + 0x100, "f", ())
+    assert fb.const_ptr(KERNEL + 0x1C120).constant == KERNEL + 0x1C120 - (1 << 64)
+    assert fb.expr("MLIL_EXTERN_PTR", 8, constant=KERNEL, offset=-8).offset == -8
+    assert fb.const(5).constant == 5
+    with pytest.raises(ValueError):
+        fb.bv.read(-0x7E5E3EE0, 4)
+    assert fb.bv.get_segment_at(KERNEL + 0x18000 - (1 << 64)) is fb.bv.get_segment_at(KERNEL + 0x18000)
+
+
+def test_kernel_addresses_are_addresses_not_negative_numbers():
+    graph = kernel_graph()
+    bv = graph.bv
+    writable, read_only, iat = KERNEL + 0x1C120, KERNEL + 0x10040, KERNEL + 0x10800
+    bv.write_bytes(writable, (0x1234).to_bytes(4, "little"))
+    bv.write_bytes(read_only, (0x5678).to_bytes(4, "little"))
+    bv.add_symbol(bn.SymbolType.DataSymbol, writable, "panic_on_oops")
+    bv.add_symbol(bn.SymbolType.ImportAddressSymbol, iat, "kmalloc")
+    printk = graph.function(KERNEL + 0x1000, "printk", ("level",))
+    init = graph.function(KERNEL + 0x2000, "init", ())
+    init.call(KERNEL + 0x2010, printk.func.start, [init.load(writable, 4)])
+    init.call(KERNEL + 0x2020, printk.func.start, [init.load(read_only, 4)])
+    init.call(KERNEL + 0x2030, printk.func.start, [init.expr("MLIL_IMPORT", 8, constant=iat)])
+    signed_iat = iat - (1 << 64)  # RegisterValue.value is a c_longlong
+    init.call(KERNEL + 0x2040, printk.func.start,
+              [init.use(init.reg("rax", 1), 8, value=bn.RegisterValue(signed_iat, 0, RVT.ImportedAddressValue))])
+    unnamed = init.reg("rax", 2)
+    init.call_result(unnamed, KERNEL + 0x3000)  # a callee without a function or a symbol
+    init.call(KERNEL + 0x2050, printk.func.start, [init.use(unnamed)])
+    result = trace_parameter(adapter.BnOracle(bv), printk.func.start, 0)
+    found = {row.address - KERNEL: row.fact for row in result.rows}
+    assert (found[0x2010].kind, found[0x2010].value, found[0x2010].label) == ("global", 0x1234, "panic_on_oops")
+    assert (found[0x2020].kind, found[0x2020].value) == ("constant", 0x5678)
+    assert found[0x2020].note == f"read-only data at {read_only:#x}"
+    note = f"the address of the import, filled in by the loader (import table entry {iat:#x})"
+    assert [(found[a].kind, found[a].label, found[a].note) for a in (0x2030, 0x2040)] == [("global", "kmalloc", note)] * 2
+    assert found[0x2050].reason == f"return value of sub_{KERNEL + 0x3000:x}"
+    texts = [text for fact in found.values() for text in (fact.label, fact.note, fact.reason)]
+    assert not [text for text in texts if "-0x" in text or "sub_-" in text]
+    extern = describe(init, init.expr("MLIL_EXTERN_PTR", 8, constant=KERNEL + 0x10900, offset=0x10))
+    assert extern.value == KERNEL + 0x10910
+    # the callee of a call, and the destination of a thunk, at such addresses
+    init.call(KERNEL + 0x2060, KERNEL + 0x3000, [init.const(1)])
+    target = adapter.target_at(bv, KERNEL + 0x2060)
+    assert (target.key, target.name, target.kind) == (KERNEL + 0x3000, f"sub_{KERNEL + 0x3000:x}", "address")
+    assert adapter.target_at(bv, KERNEL + 0x2010).key == printk.func.start
+    thunk = graph.function(KERNEL + 0x1100, "j_printk", ("level",), is_thunk=True)
+    thunk.call(KERNEL + 0x1100, printk.func.start, [thunk.use(thunk.param(0))], op="MLIL_TAILCALL")
+    assert adapter.thunk_destination(bv, thunk.func.start) == printk.func.start
+
+
+def test_addresses_are_masked_to_the_address_size():
+    """A 32-bit address the core gives sign-extended (0x80001000 as -0x7ffff000) is read at 0x80001000."""
+    arch = bn.Architecture("x86", 4)
+    bv = bn.BinaryView(bytes(0x2000), start=0x80000000, arch=arch,
+                       segments=[bn.Segment(0x80000000, 0x2000, bn.SegmentFlag.SegmentReadable)])
+    bv.write_bytes(0x80001000, (0xCAFE).to_bytes(4, "little"))
+    fb = ILGraph(bv).function(0x80000100, "f", ())
+    load = fb.expr("MLIL_LOAD_SSA", 4, src=fb.const_ptr(0x80001000 - (1 << 32), 4), src_memory=0)
+    info = describe(fb, load)
+    assert (info.op, info.value, info.note) == (OP_CONST, 0xCAFE, "read-only data at 0x80001000")
+
+
+# --------------------------------------------------------------------------- the width of a variable's known value
+
+
+def test_a_constant_known_for_a_variable_has_the_variables_width(graph):
+    """phi(-1, GetMode()) passed as an int32: the same 0xffffffff (4 bytes) as a direct SetMode(-1)."""
+    set_mode = graph.function(BASE + 0x1000, "SetMode", ("mode",), types=[bn.IntegerType(4)])
+    first = graph.function(BASE + 0x2000, "First", ())
+    mode = first.var("m", vtype=bn.IntegerType(4))
+    m1, m2, m3 = (bn.SSAVariable(mode, version) for version in (1, 2, 3))
+    first.set_value(m1, bn.const_value(-1))  # BNRegisterValue.value is a c_longlong: signed
+    first.call_result(m2, BASE + 0x9000)
+    first.phi(m3, [m1, m2])
+    first.call(BASE + 0x2010, set_mode.func.start, [first.use(m3, 4)])
+    second = graph.function(BASE + 0x3000, "Second", ())
+    second.call(BASE + 0x3010, set_mode.func.start, [second.const(-1, 4)])
+    info = describe_var(first, m1)
+    assert (info.op, info.value, info.size) == (OP_CONST, -1, 4)
+    result = trace_parameter(adapter.BnOracle(graph.bv), set_mode.func.start, 0)
+    constants = [(row.address, row.fact.value, row.fact.size) for row in result.rows if row.fact.kind == "constant"]
+    assert constants == [(BASE + 0x2010, 0xFFFFFFFF, 4), (BASE + 0x3010, 0xFFFFFFFF, 4)]
+    groups = [(g.value, g.count, g.possible) for g in overview(result.rows).groups if g.kind == "constant"]
+    assert groups == [(0xFFFFFFFF, 1, 1)]
+
+
+def test_a_character_known_for_a_one_byte_variable_is_rendered(graph):
+    put_c = graph.function(BASE + 0x1000, "PutC", ("ch",), types=[bn.IntegerType(1)])
+    caller = graph.function(BASE + 0x2000, "Caller", ())
+    char = caller.var("c", vtype=bn.IntegerType(1))
+    c1, c2, c3 = (bn.SSAVariable(char, version) for version in (1, 2, 3))
+    caller.set_value(c1, bn.const_value(0x41))
+    caller.call_result(c2, BASE + 0x9000)
+    caller.phi(c3, [c1, c2])
+    caller.call(BASE + 0x2010, put_c.func.start, [caller.use(c3, 1)])
+    caller.call(BASE + 0x2020, put_c.func.start, [caller.const(0x41, 1)])
+    found = [row.fact for row in trace_parameter(adapter.BnOracle(graph.bv), put_c.func.start, 0).rows
+             if row.fact.kind == "constant"]
+    assert [(fact.value, fact.size) for fact in found] == [(0x41, 1), (0x41, 1)]
+    assert all("'A'" in describe_fact(fact)[1] for fact in found)
+
+
+def test_a_variable_without_a_usable_type_keeps_size_zero(fb):
+    wide = fb.var("big", vtype=bn.Type(bn.TypeClass.StructureTypeClass, 16, "struct big"))
+    v1 = bn.SSAVariable(wide, 1)
+    fb.set_value(v1, bn.const_value(7))
+    assert describe_var(fb, v1).size == 0
+    untyped = fb.reg("rax", 1)
+    fb.set_value(untyped, bn.const_value(7))
+    assert describe_var(fb, untyped).size == 0
+    typed = bn.SSAVariable(fb.var("w", vtype=bn.IntegerType(2)), 4)
+    fb.phi(typed, [bn.SSAVariable(typed.var, 1), bn.SSAVariable(typed.var, 2)])
+    assert describe_var(fb, typed).size == 2
+
+
+# --------------------------------------------------------------------------- the variable at a line: possible values there
+
+
+def guarded_line(graph, pvs, values=(3, 7), result_caller=False):
+    """Handler(code) contains ``Dispatch(code)`` where Binary Ninja's possible values of ``code`` are ``pvs``;
+    callers pass ``values`` (and, with ``result_caller``, the result of another call)."""
+    handler = graph.function(BASE + 0x1000, "Handler", ("code",), types=[bn.IntegerType(4)])
+    dispatch = graph.function(BASE + 0x1800, "Dispatch", ("c",))
+    call = handler.call(BASE + 0x1040, dispatch.func.start, [handler.use(handler.param(0), 4, pvs=pvs)])
+    line = bn.HighLevelILInstruction(bn.HighLevelILFunction(handler.func), BASE + 0x1040, [handler.param_vars[0]],
+                                     call)
+    for number, value in enumerate(values):
+        main = graph.function(BASE + 0x2000 + number * 0x100, f"Main{value}", ())
+        main.call(main.func.start + 0x10, handler.func.start, [main.const(value, 4)])
+    if result_caller:
+        other = graph.function(BASE + 0x2800, "FromCall", ())
+        result = other.reg("rax", 1)
+        other.call_result(result, BASE + 0x9000)
+        other.call(BASE + 0x2810, handler.func.start, [other.use(result, 4)])
+    return handler, dispatch, line
+
+
+def line_rows(graph, handler, line):
+    start = adapter.hlil_start(line, handler.param_vars[0])
+    result = trace_value(adapter.BnOracle(graph.bv), start.handle, start.function_key, start.function_name,
+                         start.address)
+    return result, [(row.address, row.fact.kind, row.fact.value) for row in result.rows]
+
+
+def test_the_variable_at_a_line_starts_from_binary_ninjas_possible_values_there(graph):
+    """``if (code == 7) Dispatch(code);`` with callers passing 3 and 7: only 7 reaches the line."""
+    handler, dispatch, line = guarded_line(graph, PVS.constant(7))
+    _result, rows = line_rows(graph, handler, line)
+    assert rows == [(BASE + 0x1040, "constant", 7)]
+    parameter = trace_parameter(adapter.BnOracle(graph.bv), dispatch.func.start, 0).rows
+    assert [(row.address, row.fact.kind, row.fact.value) for row in parameter] == rows
+
+
+def test_values_excluded_at_the_line_are_dropped_from_the_callers(graph):
+    handler, _dispatch, line = guarded_line(graph, PVS.not_in_set_of_values([3]), result_caller=True)
+    result, rows = line_rows(graph, handler, line)
+    assert rows == [(BASE + 0x2110, "constant", 7), (BASE + 0x2810, "call-result", None)]
+    assert result.rows[1].fact.note == "possible values at the use: not {0x3}"
+    assert result.notes[0].startswith("1 values found by the walk were left out")
+
+
+def test_a_range_at_the_line_keeps_only_the_callers_values_inside_it(graph):
+    handler, _dispatch, line = guarded_line(graph, PVS.unsigned_range_value([bn.ValueRange(5, 10, 1)]),
+                                            result_caller=True)
+    result, rows = line_rows(graph, handler, line)
+    assert rows == [(BASE + 0x2110, "constant", 7), (BASE + 0x2810, "call-result", None)]
+    assert result.rows[1].fact.note == "possible values at the use: 0x5 to 0xa step 0x1"
+
+
+def test_a_variable_read_twice_at_a_line_gives_its_value_once_and_exactly(graph):
+    """``Dispatch(code, code)`` where Binary Ninja knows code is 7 there: one row of 7, passed exactly, not two
+    rows of 7 that look like one of several values."""
+    handler = graph.function(BASE + 0x1000, "Handler", ("code",), types=[bn.IntegerType(4)])
+    first, second = (handler.use(handler.param(0), 4, pvs=PVS.constant(7)) for _ in range(2))
+    call = handler.call(BASE + 0x1040, BASE + 0x9000, [first, second], register=False)
+    line = bn.HighLevelILInstruction(bn.HighLevelILFunction(handler.func), BASE + 0x1040, [handler.param_vars[0]],
+                                     call)
+    result, rows = line_rows(graph, handler, line)
+    assert rows == [(BASE + 0x1040, "constant", 7)] and not result.rows[0].joined
+    assert [(g.value, g.count, g.possible) for g in overview(result.rows).groups] == [(7, 1, 0)]
+    # reads of different parts of the variable (a field at another offset or size) are kept apart
+    low = handler.expr("MLIL_VAR_SSA_FIELD", 2, src=handler.param(0), offset=0)
+    high = handler.expr("MLIL_VAR_SSA_FIELD", 2, src=handler.param(0), offset=2)
+    byte = handler.expr("MLIL_VAR_SSA_FIELD", 1, src=handler.param(0), offset=0)
+    call = handler.call(BASE + 0x1050, BASE + 0x9000, [first, low, high, byte, second, low], register=False)
+    assert adapter._use_expressions(call, adapter._identity(handler.param_vars[0])) == [first, low, high, byte]
+
+
+def test_the_operand_walk_is_bounded(fb):
+    code = fb.param_vars[1]
+    reads = [fb.use(bn.SSAVariable(code, version)) for version in range(100)]
+    call = fb.call(BASE + 0x140, BASE + 0x9000, reads, register=False)
+    line = bn.HighLevelILInstruction(bn.HighLevelILFunction(fb.func), BASE + 0x140, [code], call)
+    start = adapter.hlil_start(line, code)
+    assert [handle.expr for handle in start.handle.handles] == reads[:adapter.MAX_HLIL_VARS]  # at most 64
+    same = [fb.use(fb.param(1)) for _ in range(100)]  # one read repeated: the same possible values every time
+    call = fb.call(BASE + 0x148, BASE + 0x9000, same, register=False)
+    line = bn.HighLevelILInstruction(bn.HighLevelILFunction(fb.func), BASE + 0x148, [code], call)
+    assert adapter.hlil_start(line, code).handle.expr is same[0]
+    wide = fb.call(BASE + 0x150, BASE + 0x9000, [fb.const(n) for n in range(5000)] + [fb.use(fb.param(1))],
+                   register=False)
+    assert adapter._use_expressions(wide, adapter._identity(code)) == []  # past the operand cap: not visited
+    assert adapter._use_expressions(None, adapter._identity(code)) == []
+
+
+# --------------------------------------------------------------------------- thunks of several instructions
+
+
+def test_a_thunk_whose_tail_call_is_its_last_instruction(graph):
+    """An arm64 ``adrp x16; ldr x16, [x16, #off]; br x16`` stub: the tail call is not at the start."""
+    got = BASE + 0x20800
+    graph.bv.add_symbol(bn.SymbolType.ImportAddressSymbol, got, "_printf")
+    stub = graph.function(BASE + 0x1200, "stub_printf", ("fmt",), is_thunk=True)
+    stub.call(BASE + 0x120C, got, [], op="MLIL_TAILCALL", iat=True)
+    stub.one_block([BASE + 0x1200, BASE + 0x1204, BASE + 0x1208, BASE + 0x120C])
+    main = graph.function(BASE + 0x2000, "main", ())
+    main.call(BASE + 0x2010, stub.func.start, [main.const_ptr(RO_DATA)])
+    other = graph.function(BASE + 0x2100, "other", ())
+    other.call(BASE + 0x2110, got, [other.const_ptr(RO_DATA + 0x10)], iat=True)
+    assert adapter.thunk_destination(graph.bv, stub.func.start) == got
+    oracle = adapter.BnOracle(graph.bv)
+    assert [(site.address, site.via) for site in oracle.call_sites(stub.func.start)] == [
+        (BASE + 0x2010, "thunk stub_printf"), (BASE + 0x2110, "")]
+    target = adapter.target_at(graph.bv, BASE + 0x2010)
+    assert (target.key, target.kind) == (stub.func.start, "thunk")
+    rows = trace_parameter(oracle, target.key, 0).rows
+    assert [(row.address, row.fact.value) for row in rows] == [(BASE + 0x2010, RO_DATA), (BASE + 0x2110, RO_DATA + 0x10)]
+    note = plugin._thunk_note(graph.bv, plugin.Query(target, ParamInfo(0), plugin.Options()), oracle)
+    assert note == "stub_printf is a thunk of _printf: the calls of both are listed"
+
+
+def test_a_thunk_of_several_blocks_or_without_llil_has_no_destination(graph):
+    target = graph.function(BASE + 0x1000, "Target", ("a",))
+    stub = graph.function(BASE + 0x1200, "odd", (), is_thunk=True)
+    stub.call(BASE + 0x1208, target.func.start, [], op="MLIL_TAILCALL", register=False)
+    assert adapter.thunk_destination(graph.bv, stub.func.start) is None  # no LLIL function: not read
+    block = stub.one_block([BASE + 0x1200, BASE + 0x1208]).basic_blocks[0]
+    assert adapter.thunk_destination(graph.bv, stub.func.start) == target.func.start
+    stub.func._llil_function = bn.LowLevelILFunction(stub.func, [block, block])
+    assert adapter.thunk_destination(graph.bv, stub.func.start) is None
+    stub.func._llil_function = bn.LowLevelILFunction(stub.func, [bn.LowLevelILBasicBlock([])])
+    assert adapter.thunk_destination(graph.bv, stub.func.start) is None
+    stub.func.fail["llil_if_available"] = RuntimeError("core")
+    assert adapter.thunk_destination(graph.bv, stub.func.start) is None
+    jump = graph.function(BASE + 0x1300, "j_raw", (), is_thunk=True)  # no MLIL call: the callee BN lists there
+    jump.raw_call_site(BASE + 0x1304, target.func.start, llil_op="LLIL_TAILCALL")
+    jump.one_block([BASE + 0x1300, BASE + 0x1304])
+    assert adapter.thunk_destination(graph.bv, jump.func.start) == target.func.start

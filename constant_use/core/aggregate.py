@@ -46,8 +46,9 @@ class ValueGroup:
     """One distinct value.
 
     ``count`` call sites pass exactly it; ``possible`` other call sites pass
-    a set that contains it, or one of several values (a phi join) of which
-    it is one.  ``callers`` are the calling functions.
+    a set that contains it, or one of several values (a phi join, also one
+    whose other source is a wrapper's parameter) of which it is one.
+    ``callers`` are the calling functions.
     """
 
     kind: str
@@ -186,7 +187,8 @@ class _Counter:
             if fact.kind == KIND_CONSTANT and is_int(fact.value):
                 key = self.integer(int(fact.value) & mask(fact.size), fact.size, fact.pointer, row)
                 if key is not None:
-                    (possible if per_path[_path_key(row)] > 1 else exact).add(key)
+                    joined = row.joined is True or per_path[_path_key(row)] > 1
+                    (possible if joined else exact).add(key)
             elif fact.kind == KIND_SET:
                 members = sorted(set(fact.values))[:self.members]
                 room = min(len(members), max(0, MAX_COUNTED_MEMBERS - self.counted_members))
@@ -233,7 +235,8 @@ def distinct_values(rows: Iterable[Row], max_members_per_set: int = 64) -> List[
     at most ``max_members_per_set`` members of each set are counted.  Counts
     are call sites: a value passed at one call site through several wrapper
     paths counts once, and the constants of a phi join (several rows at one
-    call site and path) count as possible values, like the members of a set.
+    call site and path, or a row the tracer marked ``joined``) count as
+    possible values, like the members of a set.
     Rows that were not traced are left out (see :func:`summarize`).
     """
     return _groups(sort_rows(rows, "address"), max_members_per_set, MAX_GROUPS, None)[0]

@@ -10,6 +10,7 @@ from collections import Counter
 import pytest
 
 from constant_use.core import trace as trace_module
+from constant_use.core.aggregate import distinct_values
 from constant_use.core.errors import AnalysisCancelled
 from constant_use.core.model import (KIND_CALL, KIND_CONSTANT, KIND_GLOBAL, KIND_NOT_IN_SET, KIND_RANGE, KIND_SET,
                                      KIND_STACK, KIND_UNTRACED, MAX_PHI_CHILDREN, OP_CALL, OP_CONST, OP_COPY,
@@ -589,6 +590,9 @@ def test_trace_value_reports_rows_at_the_line_and_follows_parameters():
     assert (local.address, local.function_name, local.depth, local.fact.value) == (0x140, "Handler", 0, 5)
     assert (outer.address, outer.function_name, outer.depth, outer.fact.value) == (0x9010, "Main", 1, 6)
     assert [(h.address, h.function_name, h.parameter) for h in outer.path] == [(0x140, "Handler", 1)]
+    # x = phi(5, the parameter): at the line, 5 is one of several values, and so is 6 from Main
+    assert local.joined and outer.joined
+    assert {g.value: (g.count, g.possible) for g in distinct_values(result.rows)} == {5: (0, 1), 6: (0, 1)}
     (limited,) = trace_value(oracle, "p", 0x100, "Handler", 0x140, Limits(max_depth=0)).rows
     assert limited.fact.reason.startswith("wrapper level limit")
 
@@ -979,3 +983,103 @@ def test_running_out_of_memory_inside_the_tracer_is_a_warning(monkeypatch):
     assert result.rows == () and result.truncated and result.warnings[-1].startswith("the trace stopped: MemoryError")
     result = trace_value(oracle, "c", 1, "f", 2)
     assert result.rows == () and "MemoryError" in result.warnings[-1]
+
+
+# --------------------------------------------------------------------------- joins: exact or one of several
+
+
+def joined_wrapper(oracle=None):
+    """W (1) calls T (2) at 0x110 with x = phi(5, W's parameter); Main calls W(9) at 0x210; Other calls T(5)."""
+    oracle = oracle or DictOracle()
+    oracle.names.update({1: "W", 2: "T", 3: "Main", 4: "Other"})
+    oracle.const("five", 5)
+    oracle.param("p", 1, 0)
+    oracle.phi("x", "five", "p")
+    oracle.site(2, 0x110, 1, {0: "x"})
+    oracle.site(1, 0x210, 3, {0: oracle.const("nine", 9)})
+    oracle.site(2, 0x310, 4, {0: oracle.const("five_direct", 5)})
+    return oracle
+
+
+def counts(result):
+    return {g.value: (g.count, g.possible) for g in distinct_values(result.rows) if g.kind == KIND_CONSTANT}
+
+
+def test_a_join_with_the_callers_value_counts_the_same_at_every_wrapper_level():
+    oracle = joined_wrapper()
+    for depth in (0, 1, 3):
+        assert counts(trace_parameter(oracle, 2, 0, Limits(max_depth=depth)))[5] == (1, 1), depth
+    result = trace_parameter(oracle, 2, 0, Limits(max_depth=1))
+    assert counts(result) == {5: (1, 1), 9: (0, 1)}  # 0x210 passes 9 or (in W) 5: 9 is one of several
+    by_address = {row.address: row for row in result.rows}
+    assert by_address[0x110].joined and by_address[0x210].joined and not by_address[0x310].joined
+
+
+def test_joined_marks_belong_to_the_copies_not_to_the_stored_wrapper_rows():
+    """W also calls T at 0x120 with its plain parameter: the stored rows of W are reused, unmarked there."""
+    oracle = joined_wrapper()
+    oracle.site(2, 0x120, 1, {0: "p"})
+    result = trace_parameter(oracle, 2, 0, Limits(max_depth=1))
+    assert oracle.listed[1] == 1  # W's callers were listed once
+    through = sorted((row.path[0].address, row.joined) for row in result.rows if row.path)
+    assert through == [(0x110, True), (0x120, False)]
+    assert counts(result) == {5: (1, 1), 9: (1, 0)}  # one path passes exactly 9: it counts once, exactly
+
+
+def test_a_single_source_is_exact_and_a_wrapper_keeps_inner_joins():
+    oracle = DictOracle()
+    oracle.names.update({1: "W", 2: "T", 3: "Main"})
+    oracle.param("p", 1, 0)
+    oracle.site(2, 0x110, 1, {0: "p"})  # W passes its parameter on as it is
+    oracle.const("a", 1)
+    oracle.const("b", 2)
+    oracle.phi("ab", "a", "b")
+    oracle.site(1, 0x210, 3, {0: "ab"})  # Main passes phi(1, 2) to W
+    oracle.site(1, 0x220, 3, {0: oracle.const("c", 3)})
+    result = trace_parameter(oracle, 2, 0)
+    assert [(row.address, row.fact.value, row.joined) for row in result.rows] == [
+        (0x210, 1, True), (0x210, 2, True), (0x220, 3, False)]
+    assert counts(result) == {1: (0, 1), 2: (0, 1), 3: (1, 0)}
+
+
+# --------------------------------------------------------------------------- the closed form of conversions
+
+
+def test_the_closed_form_of_a_conversion_chain_equals_applying_it():
+    import random
+
+    from constant_use.core.values import apply_transforms
+
+    rng = random.Random(0xC0DE)
+    sizes = (0, 1, 2, 3, 4, 5, 8, 9, 16, -1)
+    for _ in range(4000):
+        chain = tuple((rng.choice(("zx", "sx", "trunc", "")), rng.choice(sizes), rng.choice(sizes))
+                      for _ in range(rng.randint(0, 16)))
+        low, sign, high = trace_module._conversion(chain)
+        for value in (0, 1, 0x7F, 0x80, 0xFF, 0x8000, 0xFFFFFFFF, 1 << 63, (1 << 64) - 1, rng.getrandbits(64)):
+            assert ((value & low) - ((value & sign) << 1)) & high == apply_transforms(value, chain), (chain, value)
+
+
+def test_the_allowance_of_a_constraint_equals_its_rules():
+    import random
+
+    rng = random.Random(0xA110)
+    for _ in range(1500):
+        size = rng.choice((1, 2, 4, 8, 0, 3))
+        signed = rng.random() < 0.5
+        if rng.random() < 0.3:
+            constraint = ("not-in-set", frozenset(rng.getrandbits(rng.choice((8, 16, 64))) for _ in range(5)), signed,
+                          size, 0)
+        else:
+            low = -(1 << 63) if signed else 0
+            ranges = []
+            for _ in range(rng.randint(1, 6)):
+                start = rng.randint(low, low + (1 << 64) - 1) if rng.random() < 0.3 else rng.randint(-300, 300)
+                ranges.append((start, start + rng.randint(-5, 400), rng.choice((1, 4, -2, 0))))
+            constraint = ("range", tuple(ranges), signed, size, 0)
+        allows = trace_module._allowance(constraint)
+        probes = [rng.getrandbits(64) for _ in range(20)] + [v & ((1 << 64) - 1) for item in constraint[1]
+                                                             if isinstance(item, tuple) for v in item[:2]]
+        probes += [0, 1, 0xFF, 0x80, (1 << 64) - 1, 0xFFFFFF00]
+        for value in probes:
+            assert allows(value) == (not trace_module._rules_out(constraint, value)), (constraint, value)

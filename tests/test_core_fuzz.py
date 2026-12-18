@@ -297,6 +297,38 @@ def test_traces_match_a_brute_force_reference():
     assert compared > ROUNDS and deep > ROUNDS // 4
 
 
+def test_joined_marks_match_a_brute_force_reference():
+    """Over random wrapper graphs, a row is ``joined`` exactly when its argument, or a wrapper's argument on its
+    path, had more than one source (the memoized rows are marked on their copies only)."""
+    rng = random.Random(0x701D)
+    compared = marked = exact = 0
+    with CpuBudget():
+        for round_number in range(ROUNDS + 500):
+            if round_number < ROUNDS:
+                oracle, target, index = random_wrapper_graph(rng)
+                limits = Limits(max_depth=rng.randint(0, 5), max_sites=200_000, max_rows=500_000)
+            else:
+                oracle, target, index = random_oracle(rng, flaky=False, huge=False)
+                limits = Limits(max_depth=rng.randint(0, 3), max_sites=200_000, max_rows=500_000,
+                                max_nodes_per_argument=65536, max_total_nodes=50_000_000)
+            result = trace_parameter(oracle, target, index, limits)
+            if any("budget" in w or "more than" in w for w in result.warnings):
+                continue
+            expected = reference_keys(oracle, target, index, limits, joined=True)
+            if expected is None:
+                continue
+            found = Counter(comparable_key(row) + (row.joined,) for row in result.rows)
+            assert found == Counter(expected), round_number
+            compared += 1
+            marked += any(row.joined for row in result.rows)
+            exact += any(not row.joined and row.path for row in result.rows)
+    assert compared > ROUNDS and marked > ROUNDS // 4 and exact > ROUNDS // 8
+
+
+def comparable_key(row):
+    return row_key(row.address, tuple((h.address, h.parameter) for h in row.path), row.fact)
+
+
 def test_the_order_of_call_sites_never_changes_the_rows():
     rng = random.Random(0x0DE5)
     with CpuBudget():

@@ -23,10 +23,15 @@ joins with an explicit stack (no recursion), a seen set keyed by
 ``(key, transforms, constraints)`` (SSA loops end) and a node budget; the
 stack never holds more entries than the budget can still pop.  A copy may
 carry a use-site constraint (Binary Ninja's possible values at that use):
-constants it rules out are dropped and other rows get a note.  A value that
+constants it rules out are dropped and other rows get a note; the members
+of a set are filtered in chunks that poll for cancellation and count
+against the total node budget.  A value that
 is the caller's own parameter becomes a parameter reference, expanded
 through the callers of that function up to ``Limits.max_depth`` wrapper
-levels; that recursion is at most 16 Python frames deep.
+levels; that recursion is at most 16 Python frames deep.  When an argument
+has more than one source (a phi join, also of a constant and a parameter),
+every row it gives is marked ``joined``: none of its values is passed
+exactly.
 
 A wrapper's rows are computed once and reused for every call through it.  The
 rows depend on the chain of wrappers above only through the recursion cuts
@@ -40,6 +45,7 @@ count of all of them; equal member lists are shared between rows.
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import operator
 import unicodedata
@@ -53,8 +59,8 @@ from .model import (CONSTRAINTS, DEFAULT_LIMITS, KIND_CALL, KIND_CONSTANT, KIND_
                     OP_NOT_IN_SET, OP_PARAM, OP_PHI, OP_RANGE, OP_SET, OP_STACK, OP_UNKNOWN, OPS, TRANSFORMS, ExprInfo,
                     Fact, Hop, Limits, Row, Site, TraceResult, Transform)
 from .render import format_range
-from .values import (apply_transforms, in_ranges, is_int, mask, to_signed, transform_excluded, transform_ranges,
-                     transform_set)
+from .values import (apply_transforms, in_ranges, is_int, mask, size_or, to_signed, transform_excluded,
+                     transform_ranges, transform_set)
 
 __all__ = ("ParamRef", "clean_text", "sanitize", "trace_parameter", "trace_value", "transform_fact")
 
@@ -73,7 +79,8 @@ _SMALL_SET = 16
 """Members a set keeps once :data:`~.model.MAX_SET_MEMBERS` members are held in all."""
 _MAX_CONSTRAINT_MEMBERS = 4096
 _SET_WEIGHT = 1024
-"""Set members that count as one IL node for progress and cancellation polling."""
+"""Set members that count as one IL node for progress and cancellation polling (and, when a use-site
+constraint filters them, against the total node budget)."""
 _DROPPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
@@ -341,6 +348,68 @@ def _constraint_text(constraint: Constraint) -> str:
     return f"possible values at the use: {shown}" + (" and more" if len(data) > 4 else "")
 
 
+Conversion = Tuple[int, int, int]
+
+
+def _conversion(transforms: Tuple[Transform, ...]) -> Conversion:
+    """``(low, sign, high)`` masks with ``((v & low) - ((v & sign) << 1)) & high == apply_transforms(v, transforms)``
+    for every 64-bit ``v``.
+
+    A chain of zero extensions, sign extensions and truncations always keeps
+    the low bytes of the value, sign-extends them at most once (from the
+    narrowest sign extension that reaches the use) and keeps the low bytes
+    of the result, so one closed form replaces the chain: the cost of a
+    conversion no longer depends on how many conversions there are.
+    """
+    low, signed, high = 8, False, 8
+    for kind, from_size, to_size in reversed(transforms):  # from the definition to the use
+        target = size_or(to_size)
+        if kind == "sx":
+            source = size_or(from_size)
+            if source <= high:  # the sign bit is still there: the value is sign-extended from it
+                if source <= low:
+                    low, signed = source, True
+                high = target
+            else:  # the bits above `high` are already zero: nothing to extend
+                high = min(high, target)
+        elif kind == "zx":
+            high = min(high, size_or(from_size), target)
+        else:
+            high = min(high, target)
+    return mask(low), (1 << (8 * low - 1)) if signed else 0, mask(high)
+
+
+def _allowance(constraint: Constraint) -> Callable[[int], bool]:
+    """Whether ``constraint`` allows a value (as the use sees it): the negation of :func:`_rules_out`.
+
+    A range constraint looks the value up in its merged bounds by bisection,
+    so the cost of one test does not grow with the number of ranges.
+    """
+    kind, data, signed, size, _depth = constraint
+    width = mask(size)
+    if kind == "not-in-set":
+        return lambda value: value & width not in data
+    merged: List[List[int]] = []
+    for start, end in sorted((start, end) for start, end, _step in data if start <= end):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    starts = [start for start, _end in merged]
+    ends = [end for _start, end in merged]
+    top = (1 << (8 * size_or(size) - 1)) if signed else 0
+    find = bisect.bisect_right
+
+    def allows(value: int) -> bool:
+        number = value & width
+        if number & top:
+            number -= top << 1
+        index = find(starts, number) - 1
+        return index >= 0 and number <= ends[index]
+
+    return allows
+
+
 # --------------------------------------------------------------------------- the tracer
 
 
@@ -392,6 +461,9 @@ class _Tracer:
         self.cancelled = True
         self.stopped = True
 
+    def budget_text(self) -> str:
+        return f"the analysis budget of {self.limits.max_total_nodes} IL nodes was used up; the rest was not traced"
+
     def tick(self, weight: int = 1) -> None:
         before = self.ticks
         self.ticks += weight
@@ -414,12 +486,12 @@ class _Tracer:
                 self.progress = None
 
     def row(self, address: int, function: Any, name: str, depth: int, path: Tuple[Hop, ...], via: str,
-            fact: Fact) -> Optional[Row]:
+            fact: Fact, joined: bool = False) -> Optional[Row]:
         if self.row_count >= self.limits.max_rows:
             self.stop(f"more than {self.limits.max_rows} rows; the rest were not traced")
             return None
         self.row_count += 1
-        return Row(address, function, name, depth, path, via, fact)
+        return Row(address, function, name, depth, path, via, fact, joined)
 
     def function_name(self, key: Any) -> str:
         if key in self.names:
@@ -473,25 +545,81 @@ class _Tracer:
     def constrain(self, fact: Fact, transforms: Tuple[Transform, ...],
                   constraints: Tuple[Constraint, ...]) -> Optional[Fact]:
         """``fact`` (as defined, before ``transforms``) without what ``constraints`` rule out; None when nothing
-        is left.  Kinds without a value get the constraint as a note."""
+        is left.  Kinds without a value get the constraint as a note.
+
+        A set is filtered in chunks that each cost one tick (so a large set
+        polls for cancellation while it is filtered); when the trace stops
+        meanwhile, the set is returned as it was before that constraint and
+        marked truncated, so it never claims a filter that was not finished.
+        """
+        seen_as: Dict[int, Tuple[int, ...]] = {}  # the members as the use at a depth sees them, by depth
         for constraint in constraints:
-            below = transforms[constraint[4]:]
+            depth = constraint[4]
+            below = transforms[depth:]
             if fact.kind == KIND_CONSTANT and is_int(fact.value):
                 if _rules_out(constraint, apply_transforms(fact.value, below)):
                     self.ruled_out += 1
                     return None
             elif fact.kind == KIND_SET and fact.values:
-                kept = tuple(v for v in fact.values if not _rules_out(constraint, apply_transforms(v, below)))
-                if len(kept) != len(fact.values):
-                    if not kept and fact.total <= len(fact.values):
+                values = fact.values
+                allowed = self.filter_set(values, below, constraint, seen_as)
+                if allowed is None:
+                    return replace(fact, truncated=True)
+                if len(allowed) != len(values):
+                    if not allowed and fact.total <= len(values):
                         self.ruled_out += 1
                         return None
-                    total = fact.total - (len(fact.values) - len(kept)) if fact.total > len(fact.values) else 0
+                    kept = tuple(values[index] for index in allowed)
+                    seen_as = {key: tuple(seen[index] for index in allowed) for key, seen in seen_as.items()}
+                    total = fact.total - (len(values) - len(kept)) if fact.total > len(values) else 0
                     note = _join((fact.note, "count before the possible values at the use" if total else ""))
                     fact = replace(fact, values=kept, total=total, note=note)
             else:
                 fact = _with_note(fact, _constraint_text(constraint))
         return fact
+
+    def filter_set(self, values: Tuple[int, ...], below: Tuple[Transform, ...], constraint: Constraint,
+                   seen_as: Dict[int, Tuple[int, ...]]) -> Optional[List[int]]:
+        """The indices of the members of ``values`` that ``constraint`` allows; None when the trace stopped.
+
+        The members are converted once per constraint depth (``seen_as``
+        keeps them, in the order of ``values``) through the closed form of
+        the conversions below the constraint.  The members are walked in
+        chunks of ``_SET_WEIGHT // (1 + conversions)``, one tick each, so the
+        ticks of a set add up to members x (1 + conversions) x constraints
+        / ``_SET_WEIGHT``.  Each chunk also counts as one IL node against
+        ``Limits.max_total_nodes``, so that budget bounds the filtering of
+        many large sets too.
+        """
+        step = max(1, _SET_WEIGHT // (1 + len(below)))
+        allows = _allowance(constraint)
+        depth = constraint[4]
+        converted = seen_as.get(depth)
+        fresh: Optional[List[int]] = None
+        low = sign = high = 0
+        if converted is None and below:
+            fresh = []
+            low, sign, high = _conversion(below)
+        allowed: List[int] = []
+        for start in range(0, len(values), step):
+            if self.nodes >= self.limits.max_total_nodes:
+                self.stop(self.budget_text())
+                return None
+            self.nodes += 1
+            self.tick()
+            if self.stopped:
+                return None
+            if fresh is not None:
+                part: Any = [((v & low) - ((v & sign) << 1)) & high for v in values[start:start + step]]
+                fresh.extend(part)
+            elif converted is not None:
+                part = converted[start:start + step]
+            else:  # no conversion: the use sees the members as they are
+                part = values[start:start + step]
+            allowed.extend(index for index, seen in enumerate(part, start) if allows(seen))
+        if fresh is not None:
+            seen_as[depth] = tuple(fresh)
+        return allowed
 
     # -- one expression
 
@@ -523,8 +651,7 @@ class _Tracer:
                           "(rows marked 'budget')")
                 break
             if self.nodes >= self.limits.max_total_nodes:
-                self.stop(f"the analysis budget of {self.limits.max_total_nodes} IL nodes was used up; "
-                          "the rest was not traced")
+                self.stop(self.budget_text())
                 break
             current, transforms, notes, lossy, constraints = stack.pop()
             used += 1
@@ -671,16 +798,18 @@ class _Tracer:
                 continue
             handle, failure = self.argument(site, index)
             items: List[Item] = [failure] if failure is not None else self.evaluate(handle)
+            joined = len(items) > 1  # one of several values (a join): no row of this argument is exact
             for item in items:
                 if self.stopped and not isinstance(item, Fact):
                     break
                 if isinstance(item, Fact):
-                    made = self.row(site.address, site.function, site.function_name, depth, (), site.via, item)
+                    made = self.row(site.address, site.function, site.function_name, depth, (), site.via, item,
+                                    joined)
                     if made is None:
                         break
                     out.append(made)
                 else:
-                    rows, sub_deps = self.expand(site, item, depth, active)
+                    rows, sub_deps = self.expand(site, item, depth, active, joined)
                     out.extend(rows)
                     deps |= sub_deps
         if listing_error and not self.stopped:
@@ -704,12 +833,14 @@ class _Tracer:
         if len(variants) < _MAX_MEMO_VARIANTS:
             variants.append((found.deps, frozenset(tested for tested in found.deps if tested in active), found))
 
-    def expand(self, site: Site, ref: ParamRef, depth: int,
-               active: FrozenSet[Tuple[Any, int]]) -> Tuple[List[Row], Set[Tuple[Any, int]]]:
+    def expand(self, site: Site, ref: ParamRef, depth: int, active: FrozenSet[Tuple[Any, int]],
+               joined: bool = False) -> Tuple[List[Row], Set[Tuple[Any, int]]]:
         """Rows for a value that is parameter ``ref.index`` of the caller: the values its own callers pass.
 
         Returns the rows and the ``(function, index)`` pairs whose membership
-        in ``active`` they depend on.
+        in ``active`` they depend on.  ``joined``: the parameter is one of
+        several sources of the argument, so every row made here is marked
+        ``joined`` (on the copies; the stored rows keep their own marks).
         """
         name = self.function_name(ref.function)
         number = ref.index + 1
@@ -750,7 +881,7 @@ class _Tracer:
                     continue
                 fact = self.share(transform_fact(fact, ref.transforms, ref.notes, ref.truncated))
                 made = self.row(inner.address, inner.function, inner.function_name, inner.depth,
-                                inner.path + (hop,), inner.via, fact)
+                                inner.path + (hop,), inner.via, fact, joined or inner.joined)
                 if made is None:
                     break
                 out.append(made)
@@ -760,7 +891,7 @@ class _Tracer:
         if cut is not None:
             fact = self.constrain(_untraced(cut, ref.truncated, _join(ref.notes)), ref.transforms, ref.constraints)
             made = self.row(site.address, site.function, site.function_name, depth, (), site.via,
-                            fact)  # type: ignore[arg-type]
+                            fact, joined)  # type: ignore[arg-type]
             if made is not None:
                 out.append(made)
         return out, deps
@@ -844,17 +975,19 @@ def trace_value(oracle: Any, start_handle: Any, function_key: Any, function_name
     site = Site(int(address) & MASK64, function_key, clean_text(function_name) or "?", None, "")
     rows: List[Row] = []
     try:
-        for item in tracer.evaluate(start_handle):
+        items = tracer.evaluate(start_handle)
+        joined = len(items) > 1  # one of several values at the line
+        for item in items:
             tracer.tick()
             if tracer.cancelled:
                 break
             if isinstance(item, Fact):
-                made = tracer.row(site.address, function_key, site.function_name, 0, (), "", item)
+                made = tracer.row(site.address, function_key, site.function_name, 0, (), "", item, joined)
                 if made is None:
                     break
                 rows.append(made)
             else:
-                rows.extend(tracer.expand(site, item, 0, frozenset())[0])
+                rows.extend(tracer.expand(site, item, 0, frozenset(), joined)[0])
             if tracer.stopped:
                 break
     except (MemoryError, RecursionError) as exc:

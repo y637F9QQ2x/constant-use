@@ -18,6 +18,15 @@ behaves:
 * ``LowLevelILInstruction.mlils`` return non-SSA MLIL, and an address may
   lift to several LLIL instructions (``Function.get_llils_at``; ``get_llil_at``
   returns only the first);
+* the ``constant`` (and an extern pointer's ``offset``) of ``MLIL_CONST``,
+  ``MLIL_CONST_PTR``, ``MLIL_IMPORT`` and ``MLIL_EXTERN_PTR`` is signed, as
+  ``MediumLevelILInstruction._get_int`` returns it, so an address with the top
+  bit set comes back negative;
+* ``BinaryView.read`` raises ``ValueError`` for a negative address or length,
+  while the other address queries take an address as the ``c_ulonglong`` of
+  the core call does (a negative address wraps around);
+* ``Function.llil_if_available`` is None unless a test sets the function's
+  LLIL basic blocks (``Function.is_thunk`` is still a plain flag here);
 * ``Function.add_tag`` does nothing when the tag type does not exist;
 * an exception inside ``BinaryView.undoable_transaction`` reverts the comments
   and tags changed inside it, and so does ``revert_undo_actions``.
@@ -36,6 +45,19 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 FAKE = True
+_U64 = (1 << 64) - 1
+
+
+def _u64(addr: int) -> int:
+    """An address as the ``c_ulonglong`` argument of a core call sees it (negative values wrap around)."""
+    return addr & _U64 if isinstance(addr, int) else addr
+
+
+def _get_int(value: Any) -> Any:
+    """``MediumLevelILInstruction._get_int``: the 64-bit operand read as a signed integer."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (value & ((1 << 63) - 1)) - (value & (1 << 63))
+    return value
 
 # --------------------------------------------------------------------------- enums (names and values of the public API)
 
@@ -800,6 +822,12 @@ class Variable:
         names = getattr(self._function, "_var_names", {})
         return names.get(self._identity, f"var_{abs(self.storage):x}")
 
+    @property
+    def type(self) -> Optional["Type"]:
+        """The variable's type in its function (None when the function gives it none, as in Binary Ninja)."""
+        types = getattr(self._function, "_var_types", {})
+        return types.get(self._identity)
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Variable):
             return NotImplemented
@@ -869,6 +897,9 @@ _OPERANDS: Dict[str, Tuple[str, ...]] = {
     "MLIL_JUMP": ("dest",), "MLIL_RET": ("src",), "MLIL_NOP": (),
     "MLIL_SEPARATE_PARAM_LIST": ("params",), "MLIL_SHARED_PARAM_SLOT": ("params",),
 }
+_SIGNED_CONSTANT_OPS = frozenset({MediumLevelILOperation.MLIL_CONST, MediumLevelILOperation.MLIL_CONST_PTR,
+                                  MediumLevelILOperation.MLIL_IMPORT, MediumLevelILOperation.MLIL_EXTERN_PTR})
+"""Operations whose ``constant`` (and ``offset``) the real API reads with ``_get_int`` (signed)."""
 
 
 class MediumLevelILInstruction:
@@ -899,12 +930,22 @@ class MediumLevelILInstruction:
             failure = self.__dict__.get("raise_on", {}).get(name)
             if failure is not None:
                 raise failure
+            if name in ("constant", "offset") and self.__dict__.get("_operation") in _SIGNED_CONSTANT_OPS:
+                return _get_int(operands[name])
             return operands[name]
         raise AttributeError(f"{type(self).__name__} ({self.__dict__.get('_operation')!r}) has no attribute {name!r}")
 
     @property
     def operation(self) -> MediumLevelILOperation:
         return self._operation
+
+    @property
+    def operands(self) -> List[Any]:
+        """The operands in the order of the real ``detailed_operands`` (``raise_on["operands"]`` makes it raise)."""
+        failure = self.raise_on.get("operands")
+        if failure is not None:
+            raise failure
+        return [getattr(self, name) for name in _OPERANDS[self._operation.name] if name in self._operands]
 
     @property
     def size(self) -> int:
@@ -1037,6 +1078,39 @@ class LowLevelILInstruction:
     @property
     def mlil(self) -> Optional[MediumLevelILInstruction]:
         return self._mlils[0] if self._mlils else None
+
+
+class LowLevelILBasicBlock:
+    """The LLIL instructions of one basic block; indexing (also negative) as in the real class."""
+
+    def __init__(self, instructions: Sequence[LowLevelILInstruction]) -> None:
+        self._instructions = list(instructions)
+
+    def __len__(self) -> int:
+        return len(self._instructions)
+
+    def __iter__(self) -> Iterator[LowLevelILInstruction]:
+        return iter(list(self._instructions))
+
+    def __getitem__(self, idx: int) -> LowLevelILInstruction:
+        size = len(self._instructions)
+        if idx >= size or idx < -size:
+            raise IndexError("index out of range")
+        return self._instructions[idx]
+
+
+class LowLevelILFunction:
+    def __init__(self, source_function: Any, blocks: Sequence[LowLevelILBasicBlock]) -> None:
+        self._source_function = source_function
+        self._blocks = list(blocks)
+
+    @property
+    def source_function(self) -> Any:
+        return self._source_function
+
+    @property
+    def basic_blocks(self) -> List[LowLevelILBasicBlock]:
+        return list(self._blocks)
 
 
 class HighLevelILFunction:
@@ -1350,8 +1424,10 @@ class Function:
         self._type = func_type if func_type is not None else FunctionType(None, [])
         self._is_thunk = is_thunk
         self._var_names: Dict[Tuple[int, int, int], str] = {}
+        self._var_types: Dict[Tuple[int, int, int], Type] = {}
         self._params: List[Variable] = []
         self._mlil: Optional[MediumLevelILFunction] = None
+        self._llil_function: Optional[LowLevelILFunction] = None
         self._llil: Dict[int, LowLevelILInstruction] = {}
         self._more_llil: Dict[int, List[LowLevelILInstruction]] = {}  # further LLIL instructions at an address
         self._parameter_values: Dict[Tuple[int, int], RegisterValue] = {}
@@ -1399,6 +1475,11 @@ class Function:
     @property
     def mlil(self) -> Optional[MediumLevelILFunction]:
         return self._mlil
+
+    @property
+    def llil_if_available(self) -> Optional[LowLevelILFunction]:
+        self._check("llil_if_available")
+        return self._llil_function
 
     def get_llil_at(self, addr: int, arch: Optional[Architecture] = None) -> Optional[LowLevelILInstruction]:
         """The first LLIL instruction at ``addr`` only (``get_instruction_start``), as in Binary Ninja."""
@@ -1542,15 +1623,19 @@ class BinaryView:
     def read(self, addr: int, length: int) -> bytes:
         self._check("read")
         self.reads.append((addr, length))
-        if addr < self._start or length < 0:
+        if addr < 0 or length < 0:  # as in Binary Ninja 6.0
+            raise ValueError("length and address must both be positive")
+        if addr < self._start:
             return b""
         lo = addr - self._start
         return bytes(self._data[lo:lo + length])
 
     def is_valid_offset(self, addr: int) -> bool:
+        addr = _u64(addr)
         return any(s.start <= addr < s.end for s in self._segments)
 
     def get_segment_at(self, addr: int) -> Optional[Segment]:
+        addr = _u64(addr)
         return next((s for s in self._segments if s.start <= addr < s.end), None)
 
     # -- functions and calls
@@ -1559,28 +1644,31 @@ class BinaryView:
         return [self._functions[a] for a in sorted(self._functions)]
 
     def get_function_at(self, addr: int, plat: Any = None) -> Optional[Function]:
-        return self._functions.get(addr)
+        return self._functions.get(_u64(addr))
 
     def get_functions_containing(self, addr: int, plat: Any = None) -> List[Function]:
         self._check("get_functions_containing")
+        addr = _u64(addr)
         return [f for start, f in sorted(self._functions.items()) if start <= addr < start + f.size]
 
     def get_callers(self, addr: int) -> Iterator[ReferenceSource]:
         self._check("get_callers")
+        addr = _u64(addr)
         for caller, address, callee in self._calls:
             if callee == addr:
                 yield ReferenceSource(caller, self.arch, address)
 
     def get_callees(self, addr: int, func: Optional[Function] = None, arch: Optional[Architecture] = None) -> List[int]:
+        addr = _u64(addr)
         return [callee for caller, address, callee in self._calls
                 if address == addr and (func is None or caller is func)]
 
     # -- symbols, data, strings, types
     def get_symbol_at(self, addr: int, namespace: Any = None) -> Optional[CoreSymbol]:
-        return self._symbols.get(addr)
+        return self._symbols.get(_u64(addr))
 
     def get_data_var_at(self, addr: int) -> Optional[DataVariable]:
-        return self._data_vars.get(addr)
+        return self._data_vars.get(_u64(addr))
 
     def get_string_at(self, addr: int, partial: bool = False) -> Optional[StringReference]:
         for start, (kind, length) in self._strings.items():

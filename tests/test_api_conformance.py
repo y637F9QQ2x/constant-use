@@ -81,9 +81,10 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "CoreDataVariable"): ["type"],
     ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],
     ("function.py", "Function"): ["start", "name", "arch", "is_thunk", "type", "parameter_vars", "mlil", "comments",
-                                  "tags"],
+                                  "tags", "llil_if_available"],
     ("mediumlevelil.py", "MediumLevelILInstruction"): ["function", "expr_index", "operation", "ssa_form", "value",
-                                                       "possible_values", "size", "address", "vars_read"],
+                                                       "possible_values", "size", "address", "vars_read",
+                                                       "operands"],
     ("mediumlevelil.py", "MediumLevelILFunction"): ["source_function", "ssa_form", "il_form"],
     ("mediumlevelil.py", "MediumLevelILSeparateParamList"): ["params"],
     ("mediumlevelil.py", "MediumLevelILSharedParamSlot"): ["params"],
@@ -108,14 +109,15 @@ CLASS_ATTRIBUTES = {
     ("mediumlevelil.py", "MediumLevelILFloatConst"): ["constant"],
     ("mediumlevelil.py", "MediumLevelILUnaryBase"): ["src"],
     ("mediumlevelil.py", "SSAVariable"): ["var", "version", "name"],
-    ("lowlevelil.py", "LowLevelILInstruction"): ["mlil", "mlils", "operation"],
+    ("lowlevelil.py", "LowLevelILInstruction"): ["mlil", "mlils", "operation", "address"],
+    ("lowlevelil.py", "LowLevelILFunction"): ["basic_blocks"],
     ("highlevelil.py", "HighLevelILInstruction"): ["function", "address", "vars_read", "mlil", "mlils"],
     ("highlevelil.py", "HighLevelILFunction"): ["source_function"],
     ("variable.py", "PossibleValueSet"): ["type", "value", "values", "ranges", "offset", "mapping", "count"],
     ("variable.py", "ValueRange"): ["start", "end", "step"],
     ("variable.py", "RegisterValue"): ["value", "offset", "type", "size"],
     ("variable.py", "CoreVariable"): ["index", "storage", "source_type"],
-    ("variable.py", "Variable"): ["name", "function"],
+    ("variable.py", "Variable"): ["name", "function", "type"],
     ("variable.py", "ParameterVariables"): ["vars"],
     ("types.py", "Type"): ["type_class", "width"],
     ("types.py", "IntegerType"): ["signed"],
@@ -372,3 +374,22 @@ def test_hlil_maps_to_mlil_ssa_and_llil_to_mlil():
             ["mlil_func"], ["self.function.medium_level_il"]), name
     ssa_form = _property_body("mediumlevelil.py", "MediumLevelILInstruction", "ssa_form")
     assert "BNGetMediumLevelILSSAExprIndex" in ast.unparse(ssa_form)
+
+
+def test_signed_constants_and_reads_the_adapter_masks_for():
+    """Binary Ninja 6.0 reads MLIL constants signed and ``BinaryView.read`` rejects a negative address: the
+    adapter masks every address taken from IL to the address size (the fake models both)."""
+    get_int = ast.unparse(_property_body("mediumlevelil.py", "MediumLevelILInstruction", "_get_int"))
+    assert "1 << 63" in get_int and " - " in get_int
+    for cls in ("MediumLevelILConst", "MediumLevelILConstPtr", "MediumLevelILImport", "MediumLevelILExternPtr"):
+        assert "_get_int(0)" in ast.unparse(_property_body("mediumlevelil.py", cls, "constant")), cls
+    read = ast.unparse(_property_body("binaryview.py", "BinaryView", "read"))
+    assert "addr < 0" in read and "ValueError" in read
+
+
+def test_a_thunk_is_one_llil_block_ending_in_a_tail_call():
+    """``Function.is_thunk`` is ``llil_if_available.is_thunk``: one basic block whose last instruction is a tail
+    call, which ``_tail_target`` reads when the thunk does not start with it."""
+    assert "llil_if_available" in ast.unparse(_property_body("function.py", "Function", "is_thunk"))
+    is_thunk = ast.unparse(_property_body("lowlevelil.py", "LowLevelILFunction", "is_thunk"))
+    assert "basic_blocks[0][-1]" in is_thunk and "Tailcall" in is_thunk

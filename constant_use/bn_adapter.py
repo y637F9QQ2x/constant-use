@@ -58,6 +58,8 @@ TAG_ICON = "\U0001F522"
 MAX_THUNK_DEPTH = 4
 MAX_HLIL_VARS = 64
 MAX_PARAMS = 256
+_MAX_OPERAND_NODES = 4096
+"""Operands of one line's MLIL SSA expression visited to find the reads of a variable."""
 _POLL_REFS = 4096
 _POLL_ANNOTATIONS = 256
 
@@ -217,22 +219,34 @@ def _llils_at(func: Any, address: int, arch: Any) -> List[Any]:
     return found
 
 
-def _address_constant(expr: Any) -> Optional[int]:
-    """The address an address constant stands for (with an extern pointer's offset added)."""
+def _address(number: int, size: int) -> int:
+    """``number`` as an address of ``size`` bytes.
+
+    Binary Ninja 6.0 returns MLIL constants (``MediumLevelILConst`` and the
+    other ``constant`` properties use ``_get_int``) and register values
+    (``BNRegisterValue.value`` is a ``c_longlong``) signed, so an address with
+    the top bit set (a kernel address) comes back negative; ``BinaryView.read``
+    raises for a negative address.
+    """
+    return number & mask(size)
+
+
+def _address_constant(expr: Any, size: int) -> Optional[int]:
+    """The address an address constant stands for (with an extern pointer's offset added), as ``size`` bytes."""
     operation = _name(_safe(lambda: expr.operation))
     if operation not in _ADDRESS_OPS:
         return None
     number = _int(_safe(lambda: expr.constant))
     if number is not None and operation == "MLIL_EXTERN_PTR":
         number += _int(_safe(lambda: expr.offset)) or 0
-    return number
+    return _address(number, size) if number is not None else None
 
 
-def _callee_of(call: Any) -> Optional[int]:
+def _callee_of(call: Any, size: int) -> Optional[int]:
     dest = _safe(lambda: call.dest)
-    found = _address_constant(dest)
+    found = _address_constant(dest, size)
     if found is None and _name(_safe(lambda: dest.operation)) in _LOAD_OPS:
-        found = _address_constant(_safe(lambda: dest.src))
+        found = _address_constant(_safe(lambda: dest.src), size)
     return found
 
 
@@ -249,16 +263,43 @@ def _flat_params(params: Any, nesting: int = 0) -> List[Any]:
     return found[:MAX_PARAMS]
 
 
-def _tail_target(bv: Any, func: Any) -> Optional[int]:
-    """What the tail call at the start of a thunk jumps to (a function or an import)."""
-    start = _safe(lambda: func.start)
-    for llil in _safe(lambda: _llils_at(func, start, func.arch), []) or []:
+def _first_callee(bv: Any, func: Any, llils: Sequence[Any], address: Any, size: int) -> Optional[int]:
+    """The callee of the first MLIL call of ``llils``, else the first callee Binary Ninja lists at ``address``."""
+    for llil in llils:
         for call in _call_instructions(llil):
-            callee = _callee_of(call)
+            callee = _callee_of(call, size)
             if callee is not None:
                 return callee
-    callees = _safe(lambda: list(bv.get_callees(start, func)), []) or []
-    return callees[0] if callees and is_int(callees[0]) else None
+    if not is_int(address):
+        return None
+    callees = _safe(lambda: list(itertools.islice(bv.get_callees(address, func), 1)), []) or []
+    return _address(callees[0], size) if callees and is_int(callees[0]) else None
+
+
+def _tail_target(bv: Any, func: Any) -> Optional[int]:
+    """What the tail call of a thunk jumps to (a function or an import).
+
+    Binary Ninja 6.0's ``Function.is_thunk`` is ``llil_if_available.is_thunk``:
+    one LLIL basic block whose last instruction is a tail call.  The start of
+    the thunk is tried first (a one-instruction ``jmp``), then that last
+    instruction (a stub of several instructions: an arm64 ``adrp; ldr; br``
+    stub, an x86-64 ``endbr64; bnd jmp`` PLT entry).
+    """
+    size = view_arch(bv)[0]
+    start = _safe(lambda: func.start)
+    found = _first_callee(bv, func, _safe(lambda: _llils_at(func, start, func.arch), []) or [], start, size)
+    if found is not None:
+        return found
+    llil_function = _safe(lambda: func.llil_if_available)
+    if llil_function is None:
+        return None
+    blocks = _safe(lambda: list(itertools.islice(llil_function.basic_blocks, 2)), []) or []
+    if len(blocks) != 1:
+        return None
+    last = _safe(lambda: blocks[0][-1])
+    if last is None:
+        return None
+    return _first_callee(bv, func, [last], _safe(lambda: last.address), size)
 
 
 def thunk_destination(bv: Any, address: int) -> Optional[int]:
@@ -295,15 +336,12 @@ def _import_target(bv: Any, address: int) -> Optional[Target]:
 
 def target_at(bv: Any, address: int) -> Optional[Target]:
     """What to trace at ``address``: the callee of the call there, else an import there, else a function start."""
+    size = view_arch(bv)[0]
     for func in _safe(lambda: list(bv.get_functions_containing(address)), []) or []:
         llils = _safe(lambda func=func: _llils_at(func, address, func.arch), []) or []
-        for call in [call for llil in llils for call in _call_instructions(llil)]:
-            callee = _callee_of(call)
-            if callee is not None:
-                return _target_for_address(bv, callee)
-        callees = _safe(lambda func=func: list(bv.get_callees(address, func)), []) or []
-        if callees and is_int(callees[0]):
-            return _target_for_address(bv, callees[0])
+        callee = _first_callee(bv, func, llils, address, size)
+        if callee is not None:
+            return _target_for_address(bv, callee)
     found = _import_target(bv, address)
     if found is not None:
         return found
@@ -563,7 +601,7 @@ class BnOracle:
                 number += _int(_safe(lambda: value.offset)) or 0
             return ExprInfo(OP_CONST, key=key, size=size, value=number, pointer=kind != "ConstantValue")
         if kind == "ImportedAddressValue" and number is not None:
-            return self._import(number, size, key)
+            return self._import(_address(number, self.address_size), size, key)
         if kind in _CONSTANT_DATA and number is not None:
             return ExprInfo(OP_CONST, key=key, size=size, value=number, note="constant data")
         if kind == "ConstantDataAggregateValue":
@@ -607,6 +645,7 @@ class BnOracle:
 
     def _import(self, address: int, size: int, key: Any) -> ExprInfo:
         """The value read from an import table entry: the import's address, known only at run time."""
+        address = _address(address, self.address_size)
         return ExprInfo(OP_GLOBAL, key=key, size=size, label=self._data_name(address),
                         note=f"{_IMPORT_NOTE} (import table entry {address:#x})")
 
@@ -630,6 +669,7 @@ class BnOracle:
         return None, {}
 
     def _global(self, address: int, size: int, key: Any) -> ExprInfo:
+        address = _address(address, self.address_size)
         segment = _safe(lambda: self.bv.get_segment_at(address))
         name = self._data_name(address)
         if segment is None or not _safe(lambda: segment.readable, False):
@@ -653,11 +693,12 @@ class BnOracle:
         if operation == "MLIL_IMPORT":
             address = _int(_safe(lambda: expr.constant))
             if address is not None:
-                return self._import(address, size, key)
+                return self._import(_address(address, self.address_size), size, key)
         if operation in ("MLIL_CONST", "MLIL_CONST_PTR"):
             return ExprInfo(OP_CONST, key=key, size=size, value=expr.constant, pointer=operation != "MLIL_CONST")
         if operation == "MLIL_EXTERN_PTR":
-            return ExprInfo(OP_CONST, key=key, size=size, value=_address_constant(expr), pointer=True)
+            return ExprInfo(OP_CONST, key=key, size=size, value=_address_constant(expr, self.address_size),
+                            pointer=True)
         if operation == "MLIL_CONST_DATA":
             data = expr.constant
             if _name(_safe(lambda: data.type)) in _CONSTANT_DATA and is_int(_safe(lambda: data.value)):
@@ -697,7 +738,7 @@ class BnOracle:
                 return ExprInfo(OP_COPY, key=key, size=size, transform=transform,
                                 from_size=_int(_safe(lambda: source.size)) or 0, children=(_Expr(handle.func, source),))
         if operation in _LOAD_OPS:
-            address = _address_constant(_safe(lambda: expr.src))
+            address = _address_constant(_safe(lambda: expr.src), self.address_size)
             if address is not None:
                 return self._global(address, size, key)
         found = self._possible(_safe(lambda: expr.possible_values), size, key)
@@ -716,34 +757,38 @@ class BnOracle:
         identity = _identity(var)
         key = ("v", _safe(lambda: handle.func.start), identity, version)
         name = _var_name(var)
+        # The variable's width (0 when unknown): a constant Binary Ninja knows for it is masked and rendered at it.
+        width = _int(_safe(lambda: var.type.width)) or 0
+        width = width if 1 <= width <= 8 else 0
         if version == 0:
             params = [_identity(item) for item in itertools.islice(handle.func.parameter_vars, MAX_PARAMS)]
             if identity is not None and identity in params:
                 if _name(_safe(lambda: var.source_type)) == "CompositeParameterSourceType":
-                    return _unknown("composite parameter (a structure passed by value)", key)
-                return ExprInfo(OP_PARAM, key=key, index=params.index(identity), function=int(handle.func.start),
-                                label=name)
+                    return _unknown("composite parameter (a structure passed by value)", key, width)
+                return ExprInfo(OP_PARAM, key=key, size=width, index=params.index(identity),
+                                function=int(handle.func.start), label=name)
             return _unknown(f"entry value of {name} (not a parameter in the prototype; fix the prototype and re-run)",
-                            key)
-        known = self._register_value(_safe(lambda: handle.ssa.get_ssa_var_value(ssa_var)), 0, key)
+                            key, width)
+        known = self._register_value(_safe(lambda: handle.ssa.get_ssa_var_value(ssa_var)), width, key)
         if known is not None:
             return known
         definition = handle.ssa.get_ssa_var_definition(ssa_var)
         if definition is None:
-            return _unknown(f"no definition of {name} version {version}", key)
+            return _unknown(f"no definition of {name} version {version}", key, width)
         operation = _name(definition.operation)
         if operation == "MLIL_SET_VAR_SSA":
-            return ExprInfo(OP_COPY, key=key, children=(_Expr(handle.func, definition.src),))
+            return ExprInfo(OP_COPY, key=key, size=width, children=(_Expr(handle.func, definition.src),))
         if operation == "MLIL_VAR_PHI":
             sources = tuple(itertools.islice(definition.src, MAX_PHI_CHILDREN + 1))
-            return ExprInfo(OP_PHI, key=key, children=tuple(_Var(handle.func, handle.ssa, item) for item in sources))
+            return ExprInfo(OP_PHI, key=key, size=width,
+                            children=tuple(_Var(handle.func, handle.ssa, item) for item in sources))
         if operation in _DEFINING_CALL_OPS:
-            return ExprInfo(OP_CALL, key=key, label=self._callee_name(definition))
+            return ExprInfo(OP_CALL, key=key, size=width, label=self._callee_name(definition))
         if operation.startswith("MLIL_SET_VAR_ALIASED"):
-            return _unknown("aliased variable (memory)", key)
+            return _unknown("aliased variable (memory)", key, width)
         if operation == "MLIL_SET_VAR_SSA_FIELD":
-            return _unknown(f"partial write to {name}", key)
-        return _unknown(f"defined by {operation or 'an unknown instruction'}", key)
+            return _unknown(f"partial write to {name}", key, width)
+        return _unknown(f"defined by {operation or 'an unknown instruction'}", key, width)
 
     def _callee_name(self, call: Any) -> str:
         operation = _name(_safe(lambda: call.operation))
@@ -751,7 +796,7 @@ class BnOracle:
             return "a system call"
         if "INTRINSIC" in operation:
             return "an intrinsic"
-        callee = _callee_of(call)
+        callee = _callee_of(call, self.address_size)
         if callee is None:
             return "an indirect call"
         return self.function_name(callee)
@@ -762,7 +807,12 @@ class BnOracle:
 
 @dataclass(frozen=True)
 class LineStart:
-    """Where a variable-at-a-line trace starts: an IL handle, or the function's parameter ``param_index``."""
+    """Where a variable-at-a-line trace starts: an IL handle for the oracle.
+
+    ``param_index`` is set when the line's IL does not read the variable and
+    it is the function's parameter ``param_index``: the handle is then the
+    parameter's entry value (version 0), traced like a read of it at the line.
+    """
 
     handle: Any
     function_key: int
@@ -801,8 +851,63 @@ def hlil_variables(instr: Any) -> List[Any]:
     return found
 
 
+def _use_expressions(ssa: Any, identity: Any) -> List[Any]:
+    """The ``MLIL_VAR_SSA`` and ``MLIL_VAR_SSA_FIELD`` expressions in the operand tree of ``ssa`` that read the
+    variable ``identity``, at most :data:`MAX_HLIL_VARS`.
+
+    Reads of one SSA version in the same way (operation, size and field
+    offset) are kept once: inside one instruction they have the same
+    possible values, so a second one would only repeat the rows of the first
+    (and make its values look like one of several).  The tree is walked with
+    an explicit stack (no recursion), and at most :data:`_MAX_OPERAND_NODES`
+    operands are visited; the stack never holds more entries than can still
+    be visited.
+    """
+    found: List[Any] = []
+    if identity is None or ssa is None:
+        return found
+    seen: Set[Tuple[Any, ...]] = set()
+    stack: List[Any] = [ssa]
+    visited = 0
+    while stack and visited < _MAX_OPERAND_NODES and len(found) < MAX_HLIL_VARS:
+        item = stack.pop()
+        visited += 1
+        if isinstance(item, (list, tuple)):
+            children: Any = item
+        else:
+            operation = _name(_safe(lambda item=item: item.operation))
+            if not operation:  # a variable, a number or other data: not an expression
+                continue
+            if operation in _USE_OPS:
+                src = _safe(lambda item=item: item.src)
+                version = _safe(lambda src=src: src.version)
+                if is_int(version) and _identity(_safe(lambda src=src: src.var)) == identity:
+                    size = _int(_safe(lambda item=item: item.size))
+                    offset = _int(_safe(lambda item=item: item.offset)) if operation == "MLIL_VAR_SSA_FIELD" else 0
+                    mark = (version, operation, size, offset)
+                    if mark not in seen:
+                        seen.add(mark)
+                        found.append(item)
+                continue
+            children = _safe(lambda item=item: item.operands)
+            if not isinstance(children, (list, tuple)):
+                continue
+        room = _MAX_OPERAND_NODES - visited - len(stack)
+        if room > 0:
+            stack.extend(reversed(list(itertools.islice(children, room))))  # first operand on top
+    return found
+
+
 def hlil_start(instr: Any, var: Any) -> LineStart:
-    """The MLIL SSA reads of ``var`` at the HLIL instruction ``instr`` (ValueError when there are none)."""
+    """Where the values of ``var`` at the HLIL instruction ``instr`` come from (ValueError when it cannot say).
+
+    The start is the MLIL SSA expressions that read ``var`` at the line, so
+    Binary Ninja's possible values there (which take the branches before the
+    line into account) come first, as at a call argument.  Without such an
+    expression, the SSA versions of ``var`` that the line reads; without
+    those, a parameter's entry value (High Level IL folded the read into
+    another expression).
+    """
     func = instr.function.source_function
     address = int(instr.address)
     name = _var_name(var)
@@ -811,6 +916,12 @@ def hlil_start(instr: Any, var: Any) -> LineStart:
     if mlil is None:
         mlil = next(iter(_safe(lambda: instr.mlils, []) or []), None)
     ssa = _ssa_expression(mlil)
+    start = int(func.start)
+    uses = _use_expressions(ssa, identity)
+    if uses:
+        expressions = tuple(_Expr(func, item) for item in uses)
+        handle: Any = expressions[0] if len(expressions) == 1 else _Several(expressions)
+        return LineStart(handle, start, _function_name(func), address, None, name)
     reads: List[Any] = []
     versions: Set[int] = set()
     for item in itertools.islice(_safe(lambda: ssa.vars_read, []) or [], 4096):
@@ -818,14 +929,18 @@ def hlil_start(instr: Any, var: Any) -> LineStart:
         if is_int(version) and _identity(_safe(lambda item=item: item.var)) == identity and version not in versions:
             versions.add(version)
             reads.append(item)
-    start = int(func.start)
     if reads:
         handles = tuple(_Var(func, ssa.function, item) for item in reads)
         handle = handles[0] if len(handles) == 1 else _Several(handles)
         return LineStart(handle, start, _function_name(func), address, None, name)
     params = [_identity(item) for item in itertools.islice(func.parameter_vars, MAX_PARAMS)]
     if identity is not None and identity in params:
-        return LineStart(None, start, _function_name(func), address, params.index(identity), name)
+        # The parameter's value on entry: traced like a read of it at the line (the callers are wrapper level 1).
+        ssa_function = _safe(lambda: ssa.function) if ssa is not None else None
+        if ssa_function is None:
+            ssa_function = _safe(lambda: func.mlil.ssa_form)
+        entry = _Var(func, ssa_function, bn.SSAVariable(var, 0))
+        return LineStart(entry, start, _function_name(func), address, params.index(identity), name)
     raise ValueError(f"{name} is not read at {address:#x} in MLIL SSA (High Level IL may have folded it); pick "
                      "another line or variable")
 

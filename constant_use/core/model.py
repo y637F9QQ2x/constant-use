@@ -174,7 +174,12 @@ class Hop:
 
 @dataclass(frozen=True, slots=True)
 class Row:
-    """One value at one call site.  ``path`` lists the wrappers in between, outermost first."""
+    """One value at one call site.  ``path`` lists the wrappers in between, outermost first.
+
+    ``joined`` marks a value that is one of several at a join: the argument
+    (or a wrapper's argument on ``path``) had more than one source, so this
+    call site passes it as one of several values, not exactly.
+    """
 
     address: int
     function: Any
@@ -183,6 +188,7 @@ class Row:
     path: Tuple[Hop, ...]
     via: str
     fact: Fact
+    joined: bool = False
 
 
 def _check(name: str, value: Any, low: int, high: int) -> None:

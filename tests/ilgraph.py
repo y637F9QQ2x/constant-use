@@ -37,12 +37,16 @@ class FunctionBuilder:
 
     # -- variables
 
-    def var(self, name: str, source: Any = REG, storage: Optional[int] = None) -> bn.Variable:
+    def var(self, name: str, source: Any = REG, storage: Optional[int] = None,
+            vtype: Optional[bn.Type] = None) -> bn.Variable:
+        """A variable ``name``; ``vtype`` is its type in the function (``Variable.type``; None gives it none)."""
         if storage is None:
             self._storage += 1
             storage = self._storage
         variable = bn.Variable(self.func, source, 0, storage)
         self.func._var_names[variable._identity] = name
+        if vtype is not None:
+            self.func._var_types[variable._identity] = vtype
         return variable
 
     def set_params(self, names: Sequence[str], sources: Optional[Sequence[Any]] = None) -> List[bn.Variable]:
@@ -57,9 +61,9 @@ class FunctionBuilder:
     def ssa(self, var: bn.Variable, version: int) -> bn.SSAVariable:
         return bn.SSAVariable(var, version)
 
-    def reg(self, name: str, version: int) -> bn.SSAVariable:
-        """A fresh register variable ``name`` at ``version``."""
-        return bn.SSAVariable(self.var(name), version)
+    def reg(self, name: str, version: int, vtype: Optional[bn.Type] = None) -> bn.SSAVariable:
+        """A fresh register variable ``name`` (of type ``vtype``) at ``version``."""
+        return bn.SSAVariable(self.var(name, vtype=vtype), version)
 
     # -- expressions
 
@@ -158,6 +162,19 @@ class FunctionBuilder:
 
     def parameter_value(self, address: int, index: int, value: bn.RegisterValue) -> None:
         self.func._parameter_values[(address, index)] = value
+
+    def one_block(self, addresses: Sequence[int]) -> bn.LowLevelILFunction:
+        """The function's LLIL as one basic block of the LLIL instructions at ``addresses`` (in that order);
+        an address without one gets an ``LLIL_SET_REG``.  ``Function.llil_if_available`` returns it."""
+        instructions = []
+        for address in addresses:
+            found = self.func._llil.get(address)
+            if found is None:
+                found = self.func._llil[address] = bn.LowLevelILInstruction(None, address, [],
+                                                                            bn.LowLevelILOperation.LLIL_SET_REG)
+            instructions.append(found)
+        self.func._llil_function = bn.LowLevelILFunction(self.func, [bn.LowLevelILBasicBlock(instructions)])
+        return self.func._llil_function
 
 
 class ILGraph:

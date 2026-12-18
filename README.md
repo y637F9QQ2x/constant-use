@@ -187,10 +187,12 @@ address of an import read from the import table), `call-result` and
 - Floating-point arguments and structures passed by value are not traced.
 - The work is capped: the Call Site Limit, 50000 rows (a row found through
   wrappers counts once per level), 4096 IL nodes per argument and 2,000,000
-  in all, the members of a set a row keeps (Values Shown per Set, and
-  4,000,000 members over all rows), 65536 distinct values and 1,000,000 set
-  members counted under Values, and 4096 set members per row and 262,144 in
-  all written to an export. The report says when a cap was reached.
+  in all (filtering a large set by the possible values at a use counts one
+  node per chunk of members), the members of a set a row keeps (Values
+  Shown per Set, and 4,000,000 members over all rows), 65536 distinct values
+  and 1,000,000 set members counted under Values, and 4096 set members per
+  row and 262,144 in all written to an export. The report says when a cap
+  was reached.
 - Without an MLIL call at a call site (analysis skipped or not finished),
   `Function.get_parameter_at` is asked when the instruction there is a call,
   and such rows are marked as coming from it. Binary Ninja also lists jumps to
