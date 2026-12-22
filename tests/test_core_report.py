@@ -152,3 +152,17 @@ def test_report_cells_of_large_sets_keep_their_count():
                            options=ReportOptions(max_set_values=500))
     line = next(line for line in text.splitlines() if line.startswith("| 0x10 |"))
     assert " more | one of 500 values |" in line
+
+
+def test_the_plaintext_report_notes_values_and_reasons_left_out():
+    from constant_use.core.report import MAX_REASONS
+    rows = [row(0x1000 + i, Fact("constant", value=i, size=4)) for i in range(30)]
+    plain = plaintext_report(TARGET, PARAM, result(rows), None, ReportOptions(max_rows_shown=10))
+    assert "  ... 20 more values in the CSV and JSON exports" in plain
+    complete = plaintext_report(TARGET, PARAM, result(rows[:5]), None, ReportOptions(max_rows_shown=10))
+    assert "more values" not in complete
+    untraced = [row(0x1000 + i, Fact("untraced", reason=f"reason {i}")) for i in range(MAX_REASONS + 7)]
+    plain = plaintext_report(TARGET, PARAM, result(untraced))
+    assert "  ... 7 more reasons in the exports" in plain
+    plain = plaintext_report(TARGET, PARAM, result(untraced[:MAX_REASONS]))
+    assert "more reasons" not in plain

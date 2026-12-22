@@ -98,7 +98,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.1"
+    assert VERSION_RE.match(version) and version == "1.0.2"
     from constant_use import __version__
 
     assert __version__ == version

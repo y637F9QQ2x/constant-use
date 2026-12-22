@@ -216,6 +216,8 @@ def plaintext_report(target: Target, param: ParamInfo, result: TraceResult,
         check_cancel(should_cancel, index)
         value, detail = describe_group(group, contexts, options.max_set_values)
         out.append(f"  {value} | {detail} | {group.count} | {group.possible} | {escape_text(_callers(group), 1024)}")
+    if len(groups) > shown:
+        out.append(f"  ... {len(groups) - shown} more values in the CSV and JSON exports")
     out += ["", "Call sites (address | caller | value | details | path | via):"]
     rows = view.rows
     for index, row in enumerate(rows[:shown]):
@@ -230,6 +232,8 @@ def plaintext_report(target: Target, param: ParamInfo, result: TraceResult,
         out += ["", "Not traced (reason | rows):"]
         for reason, count in summary.untraced[:MAX_REASONS]:
             out.append(f"  {escape_text(reason)} | {count}")
+        if len(summary.untraced) > MAX_REASONS:
+            out.append(f"  ... {len(summary.untraced) - MAX_REASONS} more reasons in the exports")
     if options.annotations:
         out += ["", "Annotations:"]
         for name, value in options.annotations:

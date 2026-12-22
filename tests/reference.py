@@ -93,7 +93,7 @@ class Reference:
                 items.append(("fact", transform_fact(self.leaf(node), transforms)))
         if not items:
             items.append(("fact", Fact(KIND_UNTRACED, reason="no value found (the SSA definitions form a loop)")))
-        return items
+        return list(dict.fromkeys(items))  # sources that give the same value are one value
 
     @staticmethod
     def leaf(node: Any) -> Fact:

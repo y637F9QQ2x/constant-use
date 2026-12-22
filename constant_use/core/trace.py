@@ -108,6 +108,8 @@ class _Node:
     note: str = ""
     truncated: bool = False
     constraint: str = ""
+    caps: Tuple[str, ...] = ()
+    """Warnings for the fixed caps that cut this answer (the tracer logs them)."""
 
 
 def clean_text(value: object, limit: int = MAX_TEXT) -> str:
@@ -233,8 +235,17 @@ def sanitize(info: object) -> _Node:
         return _unknown("copy without a source", key=key)
     if op == OP_PHI and not children:
         return _unknown("phi join without sources", key=key)
+    caps: List[str] = []
+    if op == OP_PHI and len(info.children) > MAX_PHI_CHILDREN:  # type: ignore[arg-type]
+        caps.append(f"a phi join had more than {MAX_PHI_CHILDREN} sources; the rest were not traced")
+    if ((op in (OP_SET, OP_NOT_IN_SET) or constraint == "not-in-set")
+            and isinstance(info.values, (tuple, list, set, frozenset)) and len(info.values) > MAX_SET_INPUT):
+        caps.append(f"a value set had more than {MAX_SET_INPUT} members; the rest were not read")
+    if ((op == OP_RANGE or constraint == "range")
+            and isinstance(info.ranges, (tuple, list)) and len(info.ranges) > MAX_RANGES):
+        caps.append(f"a value range had more than {MAX_RANGES} parts; the rest were not read")
     return _Node(op, key, size, value, values, ranges, signed, info.pointer is True, index, function, children,
-                 transform, from_size, label, note, lossy, constraint)
+                 transform, from_size, label, note, lossy, constraint, tuple(caps))
 
 
 # --------------------------------------------------------------------------- facts
@@ -632,6 +643,8 @@ class _Tracer:
         except Exception as exc:
             return _unknown(f"analysis error: {type(exc).__name__}", truncated=False)
         node = sanitize(info)
+        for text in node.caps:
+            self.warn(text)
         if len(node.values) >= _SET_WEIGHT:  # a large set costs as much as many small nodes: poll on time
             self.tick(len(node.values) // _SET_WEIGHT)
         return node
@@ -673,11 +686,15 @@ class _Tracer:
                         below = constraints + (_constraint_of(node, len(transforms)),)
                     else:
                         lossy = True
+                        self.warn(f"a value had more than {MAX_CONSTRAINTS} use-site constraints; the rest were "
+                                  "not applied")
                 inner_notes = _add_note(notes, node.note)
                 if node.op == OP_COPY:
                     if node.transform:
                         if len(transforms) >= MAX_TRANSFORMS:
                             items.append(_untraced("too many value conversions in a row", True))
+                            self.warn(f"a value went through more than {MAX_TRANSFORMS} conversions in a row; it "
+                                      "was not traced")
                             continue
                         transforms = transforms + ((node.transform, node.from_size, node.size),)
                     stack.append((node.children[0], transforms, inner_notes, lossy, below))
@@ -702,6 +719,8 @@ class _Tracer:
                                        True))
             else:
                 items.append(_untraced("no value found (the SSA definitions form a loop)", True))
+        if len(items) > 1:  # sources that give the same value are one value, not a join
+            items = _distinct(items)
         return items
 
     def fact(self, node: _Node, transforms: Tuple[Transform, ...], notes: Tuple[str, ...], lossy: bool,
@@ -877,7 +896,11 @@ class _Tracer:
                 if self.cancelled:
                     break
                 fact = self.constrain(inner.fact, ref.transforms, ref.constraints)
-                if fact is None:
+                if fact is None:  # a row ruled out costs no row, so it counts against the node budget
+                    if self.nodes >= self.limits.max_total_nodes:
+                        self.stop(self.budget_text())
+                        break
+                    self.nodes += 1
                     continue
                 fact = self.share(transform_fact(fact, ref.transforms, ref.notes, ref.truncated))
                 made = self.row(inner.address, inner.function, inner.function_name, inner.depth,
@@ -909,6 +932,28 @@ class _Tracer:
         """The result of a trace that ran out of memory or stack: no rows, and a warning that says so."""
         self.warn(f"the trace stopped: {type(exc).__name__} (lower the limits and run it again)")
         return TraceResult((), self.sites, self.nodes, self.cancelled, True, tuple(self.warnings))
+
+
+def _distinct(items: List[Item]) -> List[Item]:
+    """``items`` with equal values merged (in first-seen order): the notes are joined and the truncated marks
+    combined, so two sources of the same value give one item."""
+    merged: Dict[Item, Item] = {}
+    for item in items:
+        if isinstance(item, Fact):
+            key: Item = replace(item, note="", truncated=False)
+            held = merged.get(key)
+            if isinstance(held, Fact):
+                item = replace(held, note=_join((held.note, item.note)), truncated=held.truncated or item.truncated)
+        else:
+            key = replace(item, notes=(), truncated=False)
+            held = merged.get(key)
+            if isinstance(held, ParamRef):
+                notes = held.notes
+                for note in item.notes:
+                    notes = _add_note(notes, note)
+                item = replace(held, notes=notes, truncated=held.truncated or item.truncated)
+        merged[key] = item
+    return list(merged.values())
 
 
 def _ascending(values: Tuple[int, ...]) -> bool:

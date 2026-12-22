@@ -13,7 +13,8 @@ from constant_use.core import trace as trace_module
 from constant_use.core.aggregate import distinct_values
 from constant_use.core.errors import AnalysisCancelled
 from constant_use.core.model import (KIND_CALL, KIND_CONSTANT, KIND_GLOBAL, KIND_NOT_IN_SET, KIND_RANGE, KIND_SET,
-                                     KIND_STACK, KIND_UNTRACED, MAX_PHI_CHILDREN, OP_CALL, OP_CONST, OP_COPY,
+                                     KIND_STACK, KIND_UNTRACED, MAX_CONSTRAINTS, MAX_PHI_CHILDREN, MAX_RANGES,
+                                     MAX_SET_INPUT, MAX_TRANSFORMS, OP_CALL, OP_CONST, OP_COPY,
                                      OP_GLOBAL, OP_NOT_IN_SET, OP_PARAM, OP_PHI, OP_RANGE, OP_SET, OP_STACK,
                                      OP_UNKNOWN, ExprInfo, Fact, Limits, Site)
 from constant_use.core.trace import ParamRef, clean_text, sanitize, trace_parameter, trace_value, transform_fact
@@ -1083,3 +1084,136 @@ def test_the_allowance_of_a_constraint_equals_its_rules():
         probes += [0, 1, 0xFF, 0x80, (1 << 64) - 1, 0xFFFFFF00]
         for value in probes:
             assert allows(value) == (not trace_module._rules_out(constraint, value)), (constraint, value)
+
+
+# --------------------------------------------------------------------------- fixed caps warn; equal sources merge
+
+
+def test_a_phi_cut_at_its_source_cap_warns_and_truncates():
+    oracle = DictOracle()
+    sources = [oracle.const(f"c{number}", number) for number in range(MAX_PHI_CHILDREN + 3)]
+    oracle.phi("x", *sources)
+    one_site(oracle, "x")
+    result = trace_parameter(oracle, TARGET, 0, Limits(max_nodes_per_argument=65536))
+    assert len(result.rows) == MAX_PHI_CHILDREN
+    assert result.truncated
+    assert f"a phi join had more than {MAX_PHI_CHILDREN} sources; the rest were not traced" in result.warnings
+
+
+def test_a_set_and_a_range_cut_at_their_caps_warn_and_truncate():
+    oracle = DictOracle()
+    oracle.site(TARGET, 0x10, 1, {0: oracle.node("s", OP_SET, values=tuple(range(MAX_SET_INPUT + 1)), size=4)})
+    oracle.site(TARGET, 0x20, 1, {0: oracle.node("r", OP_RANGE, size=4,
+                                                 ranges=tuple((n * 4, n * 4 + 1, 1) for n in range(MAX_RANGES + 1)))})
+    result = trace_parameter(oracle, TARGET, 0)
+    assert result.truncated and len(result.rows) == 2
+    assert f"a value set had more than {MAX_SET_INPUT} members; the rest were not read" in result.warnings
+    assert f"a value range had more than {MAX_RANGES} parts; the rest were not read" in result.warnings
+
+
+def test_a_capped_field_the_node_does_not_use_does_not_warn():
+    node = sanitize(ExprInfo(OP_CONST, value=1, values=tuple(range(MAX_SET_INPUT + 1)),
+                             ranges=tuple((0, 1, 1) for _ in range(MAX_RANGES + 1))))
+    assert node.caps == ()
+    oracle = DictOracle()
+    one_site(oracle, oracle.const("c", 1, values=tuple(range(MAX_SET_INPUT + 1))))
+    result = trace_parameter(oracle, TARGET, 0)
+    assert result.warnings == () and not result.truncated
+
+
+def test_too_many_conversions_in_a_row_warn_and_truncate():
+    oracle = DictOracle()
+    oracle.const("c", 1)
+    previous = "c"
+    for number in range(MAX_TRANSFORMS + 2):
+        previous = oracle.copy(f"z{number}", previous, transform="zx", from_size=4, size=8)
+    one_site(oracle, previous)
+    result = trace_parameter(oracle, TARGET, 0)
+    (fact,) = facts(result)
+    assert fact.reason == "too many value conversions in a row"
+    assert result.truncated
+    assert f"a value went through more than {MAX_TRANSFORMS} conversions in a row; it was not traced" in \
+        result.warnings
+
+
+def test_too_many_use_site_constraints_warn_and_truncate():
+    oracle = DictOracle()
+    oracle.const("c", 1)
+    previous = "c"
+    for number in range(MAX_CONSTRAINTS + 2):
+        previous = constrained(oracle, f"u{number}", previous, constraint="range", ranges=((0, 9, 1),))
+    one_site(oracle, previous)
+    result = trace_parameter(oracle, TARGET, 0)
+    assert facts(result)[0].value == 1 and result.truncated
+    assert f"a value had more than {MAX_CONSTRAINTS} use-site constraints; the rest were not applied" in \
+        result.warnings
+
+
+def test_ruled_out_caller_rows_count_against_the_node_budget(monkeypatch):
+    """M call sites in W pass W's parameter under a constraint that rules out every one of W's N caller values:
+    the replays are charged to the node budget, so the work stops at it instead of growing as M x N."""
+    oracle = DictOracle()
+    oracle.names[0x100] = "W"
+    oracle.param("p", 0x100, 0)
+    constrained(oracle, "use", "p", constraint="not-in-set", values=(0,), size=4)
+    for number in range(60):
+        oracle.site(TARGET, 0x1000 + number, 0x100, {0: "use"})
+        oracle.site(0x100, 0x9000 + number, 0x9000, {0: oracle.const(f"zero{number}", 0)})
+    calls = []
+    original = trace_module._Tracer.constrain
+
+    def counting(self, *args):
+        calls.append(1)
+        return original(self, *args)
+
+    monkeypatch.setattr(trace_module._Tracer, "constrain", counting)
+    budget = 400
+    result = trace_parameter(oracle, TARGET, 0, Limits(max_total_nodes=budget))
+    assert result.truncated and f"budget of {budget} IL nodes" in result.warnings[-1]
+    assert result.nodes_visited <= budget
+    assert len(calls) <= budget + 60  # without the charge: 60 x 60 replays
+    calls.clear()
+    full = trace_parameter(oracle, TARGET, 0)  # within the default budget the result is complete
+    assert not full.truncated and len(full.rows) == 60
+    assert all(row.fact.reason.startswith("the values from the callers are ruled out") for row in full.rows)
+
+
+def test_a_phi_of_equal_constants_is_one_exact_row():
+    oracle = DictOracle()
+    oracle.const("a", 5, note="first")
+    oracle.const("b", 5, note="second")
+    oracle.phi("x", "a", "b")
+    one_site(oracle, "x")
+    result = trace_parameter(oracle, TARGET, 0)
+    (row,) = result.rows
+    assert row.fact.value == 5 and not row.joined and row.fact.note == "first; second"
+    assert counts(result) == {5: (1, 0)}
+    (line,) = trace_value(oracle, "x", 0x2000, "caller", 0x2010).rows
+    assert line.fact.value == 5 and not line.joined
+
+
+def test_a_phi_of_equal_and_different_sources_stays_joined():
+    oracle = DictOracle()
+    oracle.const("a", 5)
+    oracle.const("b", 5, truncated=True)
+    oracle.const("c", 7)
+    oracle.phi("x", "a", "b", "c")
+    one_site(oracle, "x")
+    result = trace_parameter(oracle, TARGET, 0)
+    assert [(row.fact.value, row.fact.truncated, row.joined) for row in result.rows] == [(5, True, True),
+                                                                                        (7, False, True)]
+    assert counts(result) == {5: (0, 1), 7: (0, 1)}
+
+
+def test_a_phi_of_the_same_parameter_twice_is_not_a_join():
+    oracle = DictOracle()
+    oracle.names.update({1: "W", 2: "T", 3: "Main"})
+    oracle.param("p1", 1, 0)
+    oracle.param("p2", 1, 0)
+    oracle.phi("x", "p1", "p2")
+    oracle.site(2, 0x110, 1, {0: "x"})
+    oracle.site(1, 0x210, 3, {0: oracle.const("nine", 9)})
+    result = trace_parameter(oracle, 2, 0)
+    (row,) = result.rows
+    assert row.fact.value == 9 and not row.joined
+    assert counts(result) == {9: (1, 0)}
