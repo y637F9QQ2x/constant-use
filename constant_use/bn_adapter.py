@@ -41,13 +41,13 @@ from .core.model import (KIND_CONSTANT, KIND_GLOBAL, KIND_SET, MAX_CONTEXTS, MAX
                          MAX_SET_INPUT, MAX_STRING_READ, OP_CALL, OP_CONST, OP_COPY, OP_GLOBAL, OP_NOT_IN_SET,
                          OP_PARAM, OP_PHI, OP_RANGE, OP_SET, OP_STACK, OP_UNKNOWN, ExprInfo, ParamInfo, Row, Site,
                          Target, TraceResult)
-from .core.render import EnumTable, ValueContext, enum_table, enum_text, escape_text
+from .core.render import EnumTable, ValueContext, enum_table, enum_text, escape_text, pseudo_handle_text
 from .core.strings import decode_string
 from .core.values import int_from_bytes, is_int, mask
 
 __all__ = [
     "LOGGER_NAME", "MAX_THUNK_DEPTH", "TAG_ICON", "TAG_TYPE", "AnnotationSummary", "BnOracle", "LineStart",
-    "analysis_busy", "apply_annotations", "function_target", "hlil_start", "hlil_variables", "log", "param_info",
+    "MAX_UNRENDERED_COUNTED", "analysis_busy", "apply_annotations", "contexts_left_out", "function_target", "hlil_start", "hlil_variables", "log", "param_info",
     "prototype", "remove_annotations", "show_message", "show_report", "target_at", "thunk_destination", "ui_enabled",
     "value_contexts", "view_arch",
 ]
@@ -58,6 +58,8 @@ TAG_ICON = "\U0001F522"
 MAX_THUNK_DEPTH = 4
 MAX_HLIL_VARS = 64
 MAX_PARAMS = 256
+MAX_UNRENDERED_COUNTED = 65536
+"""Distinct values past :data:`MAX_CONTEXTS` that :func:`contexts_left_out` counts before it says "at least"."""
 _MAX_OPERAND_NODES = 4096
 """Operands of one line's MLIL SSA expression visited to find the reads of a variable."""
 _POLL_REFS = 4096
@@ -966,11 +968,13 @@ def _string_at(bv: Any, value: int) -> Tuple[str, str]:
     return escape_text(decoded.text, MAX_DECODED_CHARS + 3), decoded.kind
 
 
-def _context_values(result: TraceResult, max_set_values: int, pointer_param: bool) -> List[Tuple[int, bool, int]]:
-    """``(value, may be a pointer, size)`` of the distinct values worth a lookup, at most MAX_CONTEXTS."""
-    found: List[Tuple[int, bool, int]] = []
+def _distinct_values(result: TraceResult, max_set_values: int, pointer_param: bool,
+                     should_cancel: ShouldCancel = None) -> Iterator[Tuple[int, bool, int]]:
+    """``(value, may be a pointer, size)`` of each distinct value worth a lookup, rows by address."""
     seen: Set[int] = set()
-    for row in sorted(result.rows, key=lambda r: r.address):
+    for count, row in enumerate(sorted(result.rows, key=lambda r: r.address)):
+        if count % 256 == 0 and should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("cancelled while counting values")
         fact = row.fact
         candidates: Sequence[int] = ()
         pointer = pointer_param
@@ -982,10 +986,25 @@ def _context_values(result: TraceResult, max_set_values: int, pointer_param: boo
         for value in candidates:
             if value not in seen:
                 seen.add(value)
-                found.append((value, pointer, fact.size))
-                if len(found) >= MAX_CONTEXTS:
-                    return found
-    return found
+                yield value, pointer, fact.size
+
+
+def _context_values(result: TraceResult, max_set_values: int, pointer_param: bool) -> List[Tuple[int, bool, int]]:
+    """``(value, may be a pointer, size)`` of the distinct values worth a lookup, at most MAX_CONTEXTS."""
+    return list(itertools.islice(_distinct_values(result, max_set_values, pointer_param), MAX_CONTEXTS))
+
+
+def contexts_left_out(result: TraceResult, param: ParamInfo, *, max_set_values: int = 64,
+                      should_cancel: ShouldCancel = None) -> Tuple[int, bool]:
+    """``(count, at least)``: the distinct values past :data:`MAX_CONTEXTS` that :func:`value_contexts` does not
+    look up (no symbol, string or enumeration text); the count stops at :data:`MAX_UNRENDERED_COUNTED`, and
+    ``at least`` says it did."""
+    rest = itertools.islice(_distinct_values(result, max_set_values, param.pointer, should_cancel), MAX_CONTEXTS,
+                            MAX_CONTEXTS + MAX_UNRENDERED_COUNTED + 1)
+    count = sum(1 for _value in rest)
+    if count > MAX_UNRENDERED_COUNTED:
+        return MAX_UNRENDERED_COUNTED, True
+    return count, False
 
 
 def value_contexts(bv: Any, result: TraceResult, param: ParamInfo, *, max_set_values: int = 64,
@@ -1003,6 +1022,8 @@ def value_contexts(bv: Any, result: TraceResult, param: ParamInfo, *, max_set_va
             if table is None:
                 table = tables[width] = enum_table(param.enum_members, width)
             enum = enum_text(value, table)
+        elif param.type_text:  # HKEY and HANDLE: Windows predefined keys and pseudo handles
+            enum = pseudo_handle_text(param.type_text, value, param.size or size)
         symbol = string = kind = note = ""
         if _safe(lambda: bool(bv.is_valid_offset(value)), False):
             found = _safe(lambda: bv.get_symbol_at(value))

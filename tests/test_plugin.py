@@ -362,6 +362,68 @@ def test_cancellation_gives_a_partial_report_and_no_edits(shape, tmp_path):
     assert plugin._RUNNING == set()
 
 
+def test_a_complete_trace_logs_done_at_info(shape):
+    answer(parameter=1)
+    plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    assert any(text.startswith("CreateFileInternal arg2: 28 rows from ") and text.endswith("call sites (done)")
+               for text in bn.logs("info"))
+    assert not any(text.startswith("CreateFileInternal arg2:") for text in bn.logs("warn"))
+
+
+def test_a_truncated_trace_logs_at_warn_with_every_warning(shape):
+    plugin._register_settings()
+    bn.Settings().set_integer("constant_use.maxCallSites", 2)
+    answer(parameter=1)
+    task = plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    result = task.outcome.result
+    assert result.truncated and not result.cancelled and result.warnings
+    warns = bn.logs("warn")
+    assert (f"CreateFileInternal arg2: at least {len(result.rows)} rows from at least {result.sites_visited} call "
+            "sites (truncated, partial result)") in warns
+    for warning in result.warnings:
+        assert f"CreateFileInternal arg2: {warning}" in warns
+    assert not any(text.endswith("(done)") for text in bn.logs("info"))
+    assert "- **Call sites visited:** at least " in report_text()
+
+
+@pytest.mark.parametrize("left, at_least, text", [
+    (7, False, "symbols, strings and enumeration members were looked up for the first 4096 distinct values; 7 more "
+               "were not rendered"),
+    (65536, True, "symbols, strings and enumeration members were looked up for the first 4096 distinct values; at "
+                  "least 65536 more were not rendered"),
+])
+def test_values_past_the_rendering_cap_are_noted_and_logged(shape, monkeypatch, left, at_least, text):
+    monkeypatch.setattr(adapter, "contexts_left_out", lambda *a, **k: (left, at_least))
+    answer(parameter=1)
+    plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    assert f"- **Note:** {text}" in report_text() and text in bn.logs("warn")
+
+
+def test_no_rendering_note_below_the_cap(shape):
+    answer(parameter=1)
+    plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    assert "were not rendered" not in report_text()
+    assert not any("were not rendered" in text for text in bn.logs("warn"))
+
+
+def test_cancelling_while_counting_unrendered_values(shape, monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise plugin.AnalysisCancelled("stop")
+
+    monkeypatch.setattr(adapter, "contexts_left_out", cancelled)
+    answer(parameter=1, tag=True)
+    task = plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    assert task.outcome.result.cancelled and not any(f.tags for f in shape["graph"].bv.functions)
+
+
+def test_a_cancelled_trace_logs_at_warn(shape):
+    bn.cancel_after(0)
+    answer(parameter=1)
+    plugin.values_for_function(shape["graph"].bv, target_function(shape))
+    assert any(text.startswith("CreateFileInternal arg2: at least ") and text.endswith("(cancelled, partial result)")
+               for text in bn.logs("warn"))
+
+
 def test_cancelling_while_rendering_or_annotating(shape, monkeypatch):
     bv = shape["graph"].bv
 

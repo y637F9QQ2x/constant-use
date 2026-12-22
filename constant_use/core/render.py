@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import unicodedata
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .model import (KIND_CALL, KIND_CONSTANT, KIND_GLOBAL, KIND_NOT_IN_SET, KIND_RANGE, KIND_SET, KIND_STACK,
                     MAX_TEXT, Fact)
 from .values import is_int, mask, size_or, to_signed
 
-__all__ = ("MAX_ENUM_MEMBERS", "MAX_VALUE_TEXT", "EnumTable", "ValueContext", "describe_fact", "enum_table",
-           "enum_text", "escape_text", "format_char", "format_hex", "format_range", "format_signed", "format_values")
+__all__ = ("MAX_ENUM_MEMBERS", "MAX_VALUE_TEXT", "PSEUDO_HANDLES", "EnumTable", "ValueContext", "describe_fact",
+           "enum_table", "enum_text", "escape_text", "format_char", "format_hex", "format_range", "format_signed",
+           "format_values", "pseudo_handle_text")
 
 MAX_ENUM_MEMBERS = 4096
 MAX_VALUE_TEXT = 4096
@@ -151,6 +153,35 @@ def enum_text(value: int, members: Union[EnumTable, Sequence[Tuple[str, int]], N
     if covered != value:
         return None
     return escape_text(" | ".join(name for _member, name in sorted(chosen)), MAX_TEXT)
+
+
+_HKEY_NAMES = ("HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "HKEY_USERS", "HKEY_PERFORMANCE_DATA",
+               "HKEY_CURRENT_CONFIG", "HKEY_DYN_DATA", "HKEY_CURRENT_USER_LOCAL_SETTINGS")
+
+PSEUDO_HANDLES: Mapping[str, Tuple[Tuple[str, int], ...]] = MappingProxyType({
+    # winreg.h: ((HKEY)(ULONG_PTR)((LONG)0x8000000N)), sign-extended to the pointer size
+    "HKEY": tuple((name, number - 0x80000000) for number, name in enumerate(_HKEY_NAMES)),
+    # winbase.h / ntpsapi.h pseudo handles: (HANDLE)(LONG_PTR)-N
+    "HANDLE": (("INVALID_HANDLE_VALUE / current process", -1), ("current thread", -2),
+               ("current thread effective token", -6)),
+})
+"""Windows predefined handle values by the exact type text of the parameter (as signed or sign-extended numbers)."""
+
+
+def pseudo_handle_text(type_text: object, value: object, size: object = 8) -> Optional[str]:
+    """The name of a Windows predefined key or pseudo handle when the parameter's type text is exactly ``HKEY`` or
+    ``HANDLE`` and ``value`` (masked to ``size`` bytes) is one of them, else None."""
+    if not isinstance(type_text, str) or not is_int(value):
+        return None
+    table = PSEUDO_HANDLES.get(type_text.strip())
+    if table is None:
+        return None
+    width = mask(size)
+    number = value & width  # type: ignore[operator]
+    for name, member in table:
+        if member & width == number:
+            return name
+    return None
 
 
 def _number(value: int, signed: bool) -> str:

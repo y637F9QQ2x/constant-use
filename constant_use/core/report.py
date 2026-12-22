@@ -95,13 +95,15 @@ def _first_sites(ordered: Sequence[Row]) -> Dict[str, List[int]]:
 def _header(target: Target, param: ParamInfo, result: TraceResult, options: ReportOptions,
             view: Overview) -> List[Tuple[str, str]]:
     summary = view.summary
+    # A trace a limit or a cancel cut short found only part of the call sites, rows and values: lower bounds.
+    least = "at least " if result.truncated or result.cancelled else ""
     items = [
         ("Target", _target_line(target)),
         ("Parameter", _param_line(param)),
         ("Wrapper levels", f"{options.max_depth} (deepest used: {summary.max_depth_used})"),
-        ("Call sites visited", str(result.sites_visited)),
-        ("Rows", f"{summary.rows} at {summary.call_sites} addresses"),
-        ("Distinct values", str(len(view.groups))),
+        ("Call sites visited", f"{least}{result.sites_visited}"),
+        ("Rows", f"{least}{summary.rows} at {summary.call_sites}{' or more' if least else ''} addresses"),
+        ("Distinct values", f"{least}{len(view.groups)}"),
         ("Resolved", f"{summary.resolved} of {summary.rows} rows ({summary.resolved_ratio * 100:.0f}%)"),
     ]
     shown = options.max_set_values

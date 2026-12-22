@@ -109,8 +109,11 @@ def test_entry_point_has_the_required_shape():
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc",
-                     "requests", "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio"}
-DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink"}
+                     "requests", "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
+                     "shutil"}
+DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink", "rmdir", "removedirs", "truncate"}
+#: Deleting methods flagged on any receiver (``Path(p).unlink()``, ``path.rmdir()``, ``tree.rmtree()``).
+DANGEROUS_METHODS = {"unlink", "rmdir", "rmtree"}
 #: Whole families: os.spawnl/spawnv/spawnle/..., os.execv/execvp/execle/..., os.posix_spawn(p), os.fork/forkpty.
 DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn", "fork")
 
@@ -134,6 +137,9 @@ def _forbidden(tree: ast.AST) -> list:
             func = node.func
             if isinstance(func, ast.Name) and func.id in DANGEROUS_CALLS:
                 problems.append(f"{node.lineno} calls {func.id}")
+            os_call = isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os"
+            if isinstance(func, ast.Attribute) and func.attr in DANGEROUS_METHODS and not os_call:
+                problems.append(f"{node.lineno} calls .{func.attr}")
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                 if func.value.id == "os" and _dangerous_os(func.attr):
                     problems.append(f"{node.lineno} calls os.{func.attr}")
@@ -157,6 +163,16 @@ def test_the_forbidden_call_check_catches_indirect_forms():
     assert problems == ["imports os.execvp", "imports builtins.eval", "4 calls builtins.eval",
                         "5 calls os.posix_spawnp", "6 calls os.forkpty", "7 calls os.spawnvpe"]
     assert _forbidden(ast.parse("import os\nos.path.exists(p)\nos.getcwd()\n")) == []
+
+
+def test_the_forbidden_call_check_catches_deleting_calls_on_any_receiver():
+    snippet = ("import shutil\nfrom shutil import rmtree\nimport os\nos.rmdir(d)\nos.removedirs(d)\nos.truncate(p, 0)\n"
+               "pathlib.Path(p).unlink()\npath.rmdir()\nshutil.rmtree(d)\nos.unlink(p)\n")
+    problems = _forbidden(ast.parse(snippet))
+    assert problems == ["imports shutil", "imports shutil", "4 calls os.rmdir", "5 calls os.removedirs",
+                        "6 calls os.truncate", "7 calls .unlink", "8 calls .rmdir", "9 calls .rmtree",
+                        "10 calls os.unlink"]
+    assert _forbidden(ast.parse("import pathlib\npathlib.Path(p).write_text(t)\npath.exists()\n")) == []
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

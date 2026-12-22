@@ -783,9 +783,15 @@ class _Tracer:
             return None, _untraced("argument not available at this call")
         return handle, None
 
-    def rows_for(self, key: Any, index: int, depth: int, active: FrozenSet[Tuple[Any, int]]) -> _Found:
-        """Rows for parameter ``index`` of the function ``key`` at every call of it."""
-        out: List[Row] = []
+    def rows_for(self, key: Any, index: int, depth: int, active: FrozenSet[Tuple[Any, int]],
+                 out: Optional[List[Row]] = None) -> _Found:
+        """Rows for parameter ``index`` of the function ``key`` at every call of it.
+
+        ``out``: the list the rows are appended to (a caller that passes its
+        own list keeps the rows found so far when the walk raises).
+        """
+        if out is None:
+            out = []
         deps: Set[Tuple[Any, int]] = set()
         listed = skipped = 0
         iterator, listing_error = self.call_sites(key)
@@ -928,10 +934,15 @@ class _Tracer:
         return TraceResult(tuple(rows), self.sites, self.nodes, self.cancelled, self.truncated, tuple(self.warnings),
                            notes)
 
-    def failed(self, exc: BaseException) -> TraceResult:
-        """The result of a trace that ran out of memory or stack: no rows, and a warning that says so."""
+    def failed(self, exc: BaseException, rows: List[Row]) -> TraceResult:
+        """The result of a trace that ran out of memory or stack: the rows found until then, and a warning that
+        says so (when even the copy of the rows fails, no rows)."""
         self.warn(f"the trace stopped: {type(exc).__name__} (lower the limits and run it again)")
-        return TraceResult((), self.sites, self.nodes, self.cancelled, True, tuple(self.warnings))
+        try:
+            kept = tuple(rows)
+        except MemoryError:
+            kept = ()
+        return TraceResult(kept, self.sites, self.nodes, self.cancelled, True, tuple(self.warnings))
 
 
 def _distinct(items: List[Item]) -> List[Item]:
@@ -996,11 +1007,12 @@ def trace_parameter(oracle: Any, target_key: Any, index: int, limits: Limits = D
     if not _hashable(target_key):
         raise TypeError("the target key must be hashable")
     tracer = _Tracer(oracle, limits, should_cancel, progress)
+    rows: List[Row] = []  # owned here, so the rows found before a MemoryError or RecursionError are kept
     try:
-        found = tracer.rows_for(target_key, index, 0, frozenset({(target_key, index)}))
+        tracer.rows_for(target_key, index, 0, frozenset({(target_key, index)}), rows)
     except (MemoryError, RecursionError) as exc:
-        return tracer.failed(exc)
-    return tracer.result(list(found.rows))
+        return tracer.failed(exc, rows)
+    return tracer.result(rows)
 
 
 def trace_value(oracle: Any, start_handle: Any, function_key: Any, function_name: str, address: int,
@@ -1036,5 +1048,5 @@ def trace_value(oracle: Any, start_handle: Any, function_key: Any, function_name
             if tracer.stopped:
                 break
     except (MemoryError, RecursionError) as exc:
-        return tracer.failed(exc)
+        return tracer.failed(exc, rows)
     return tracer.result(rows)

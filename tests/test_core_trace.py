@@ -986,6 +986,80 @@ def test_running_out_of_memory_inside_the_tracer_is_a_warning(monkeypatch):
     assert result.rows == () and "MemoryError" in result.warnings[-1]
 
 
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_rows_found_before_running_out_of_memory_or_stack_are_kept(monkeypatch, error):
+    oracle = DictOracle()
+    for number in range(5):
+        one_site(oracle, oracle.const(f"c{number}", 0x10 + number), address=0x2010 + number * 0x10)
+    real = trace_module._Tracer.evaluate
+    calls = []
+
+    def evaluate(self, handle):
+        calls.append(handle)
+        if len(calls) > 3:
+            raise error()
+        return real(self, handle)
+
+    monkeypatch.setattr(trace_module._Tracer, "evaluate", evaluate)
+    result = trace_parameter(oracle, TARGET, 0)
+    assert [row.fact.value for row in result.rows] == [0x10, 0x11, 0x12]
+    assert result.truncated and result.warnings[-1] == (f"the trace stopped: {error.__name__} (lower the limits "
+                                                        "and run it again)")
+    assert result.sites_visited == 4
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_wrapper_rows_found_before_running_out_of_memory_are_kept(monkeypatch, error):
+    oracle = DictOracle()
+    oracle.names.update({0x100: "W", 0x300: "Main"})
+    one_site(oracle, oracle.const("direct", 7), address=0x2010)
+    oracle.site(TARGET, 0x110, 0x100, {0: oracle.param("p", 0x100, 0)})
+    oracle.site(0x100, 0x310, 0x300, {0: oracle.const("nine", 9)})
+    one_site(oracle, oracle.const("late", 8), address=0x2090)
+    real = trace_module._Tracer.evaluate
+    seen = []
+
+    def evaluate(self, handle):
+        seen.append(handle)
+        if handle == "late":
+            raise error()
+        return real(self, handle)
+
+    monkeypatch.setattr(trace_module._Tracer, "evaluate", evaluate)
+    result = trace_parameter(oracle, TARGET, 0)
+    assert [row.fact.value for row in result.rows] == [7, 9]
+    assert result.rows[1].depth == 1 and result.truncated and error.__name__ in result.warnings[-1]
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_trace_value_keeps_rows_found_before_running_out_of_memory(monkeypatch, error):
+    oracle = DictOracle()
+    oracle.phi("x", oracle.const("a", 1), oracle.const("b", 2))
+    real = trace_module._Tracer.row
+    made = []
+
+    def row(self, *args, **kwargs):
+        made.append(args)
+        if len(made) > 1:
+            raise error()
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(trace_module._Tracer, "row", row)
+    result = trace_value(oracle, "x", 1, "f", 0x40)
+    assert len(result.rows) == 1 and result.rows[0].fact.value in (1, 2) and result.rows[0].joined
+    assert result.truncated and error.__name__ in result.warnings[-1]
+
+
+def test_a_failed_copy_of_the_partial_rows_gives_no_rows():
+    class Exploding(list):
+        def __iter__(self):
+            raise MemoryError()
+
+    tracer = trace_module._Tracer(DictOracle(), Limits(), None, None)
+    result = tracer.failed(MemoryError(), Exploding([object()]))
+    assert result.rows == () and result.truncated and "MemoryError" in result.warnings[-1]
+
+
 # --------------------------------------------------------------------------- joins: exact or one of several
 
 

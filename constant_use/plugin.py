@@ -25,7 +25,7 @@ from . import bn_adapter as adapter
 from .core.aggregate import Overview, overview
 from .core.errors import AnalysisCancelled
 from .core.export import to_csv, to_json
-from .core.model import Limits, ParamInfo, Target, TraceResult
+from .core.model import MAX_CONTEXTS, Limits, ParamInfo, Target, TraceResult
 from .core.report import ReportOptions, markdown_report, plaintext_report
 from .core.trace import trace_parameter, trace_value
 
@@ -284,6 +284,13 @@ def execute(bv: Any, query: Query, *, should_cancel: Optional[Callable[[], bool]
             say("Rendering values")
             contexts = adapter.value_contexts(bv, result, query.param, max_set_values=options.max_set_values,
                                               should_cancel=should_cancel)
+            left_out, at_least = adapter.contexts_left_out(result, query.param, max_set_values=options.max_set_values,
+                                                           should_cancel=should_cancel)
+            if left_out:
+                text = (f"symbols, strings and enumeration members were looked up for the first {MAX_CONTEXTS} "
+                        f"distinct values; {'at least ' if at_least else ''}{left_out} more were not rendered")
+                notes.append(text)
+                adapter.log("warn", text)
             say("Counting values")
             view = overview(result.rows, options.max_set_values, should_cancel=should_cancel)
             if query.save_to:
@@ -417,9 +424,15 @@ class TraceTask(_Task):
         result = outcome.result
         title = f"{MENU}: {self.query.target.name} {self.query.param.label}"
         adapter.show_report(self.bv, title, outcome.markdown, outcome.plaintext)
-        state = "cancelled, partial result" if result.cancelled else "done"
-        adapter.log("info", f"{self.query.target.name} {self.query.param.label}: {len(result.rows)} rows from "
-                            f"{result.sites_visited} call sites ({state})")
+        name = f"{self.query.target.name} {self.query.param.label}"
+        if result.cancelled or result.truncated:  # rows were left out: say so at warn, with every limit hit
+            state = "cancelled, partial result" if result.cancelled else "truncated, partial result"
+            adapter.log("warn", f"{name}: at least {len(result.rows)} rows from at least {result.sites_visited} "
+                                f"call sites ({state})")
+            for warning in result.warnings:
+                adapter.log("warn", f"{name}: {warning}")
+        else:
+            adapter.log("info", f"{name}: {len(result.rows)} rows from {result.sites_visited} call sites (done)")
         self.completed = True
 
 

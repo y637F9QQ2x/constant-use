@@ -67,6 +67,27 @@ def test_banners_warnings_notes_and_annotations():
     assert "Cancelled:" in plain and "Annotations:" in plain and "  Tags added: 1" in plain
 
 
+def test_complete_traces_print_exact_counts():
+    text = markdown_report(TARGET, PARAM, sample())
+    for needle in ("- **Call sites visited:** 6\n", "- **Rows:** 6 at 6 addresses\n", "- **Distinct values:** 4\n"):
+        assert needle in text, needle
+    assert "at least" not in text and "or more addresses" not in text
+
+
+@pytest.mark.parametrize("fields", [{"truncated": True}, {"cancelled": True}, {"truncated": True, "cancelled": True}])
+def test_cut_short_traces_print_lower_bounds(fields):
+    rows = sample().rows
+    data = result(rows, **fields)
+    text = markdown_report(TARGET, PARAM, data)
+    for needle in ("- **Call sites visited:** at least 6\n", "- **Rows:** at least 6 at 6 or more addresses\n",
+                   "- **Distinct values:** at least 4\n"):
+        assert needle in text, needle
+    plain = plaintext_report(TARGET, PARAM, data)
+    for needle in ("Call sites visited: at least 6\n", "Rows: at least 6 at 6 or more addresses\n",
+                   "Distinct values: at least 4\n"):
+        assert needle in plain, needle
+
+
 def test_no_rows():
     text = markdown_report(TARGET, PARAM, result([]))
     assert "No call sites of CreateFileInternal were found." in text and "## Values" not in text

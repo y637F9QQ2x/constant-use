@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from constant_use.core.model import Fact
-from constant_use.core.render import (ValueContext, describe_fact, enum_table, enum_text, escape_text, format_char,
-                                      format_hex, format_range, format_signed, format_values)
+from constant_use.core.render import (PSEUDO_HANDLES, ValueContext, describe_fact, enum_table, enum_text, escape_text,
+                                      format_char, format_hex, format_range, format_signed, format_values,
+                                      pseudo_handle_text)
 
 ACCESS = (("GENERIC_READ", 0x80000000), ("GENERIC_WRITE", 0x40000000), ("GENERIC_EXECUTE", 0x20000000),
           ("GENERIC_ALL", 0x10000000), ("DELETE", 0x10000), ("NONE", 0))
@@ -132,3 +133,19 @@ def test_enum_tables_give_the_same_answers_as_member_lists():
     assert enum_text(1, duplicate) == "FIRST" and enum_table(None).flags == ()
     wide = enum_table((("ALL", 0xFFFFFFFF),), 4)
     assert enum_text(-1, wide) == "ALL"
+
+
+def test_pseudo_handle_text():
+    assert pseudo_handle_text("HKEY", 0xFFFFFFFF80000000) == "HKEY_CLASSES_ROOT"
+    assert pseudo_handle_text(" HKEY ", 0x80000003, 4) == "HKEY_USERS"
+    assert pseudo_handle_text("HKEY", 0x80000003, 8) is None  # zero-extended: not the sign-extended key
+    assert pseudo_handle_text("HKEY", 0xFFFFFFFF80000008) is None
+    assert pseudo_handle_text("HANDLE", -1 & 0xFFFFFFFFFFFFFFFF) == "INVALID_HANDLE_VALUE / current process"
+    assert pseudo_handle_text("HANDLE", 0xFFFFFFFE, 4) == "current thread"
+    assert pseudo_handle_text("HANDLE", 0) is None
+    assert pseudo_handle_text("hkey", 0xFFFFFFFF80000000) is None
+    assert pseudo_handle_text(None, 0xFFFFFFFF80000000) is None
+    assert pseudo_handle_text("HKEY", "0x80000000") is None
+    assert len(PSEUDO_HANDLES["HKEY"]) == 8 and len(PSEUDO_HANDLES["HANDLE"]) == 3
+    with pytest.raises(TypeError):
+        PSEUDO_HANDLES["X"] = ()  # type: ignore[index]

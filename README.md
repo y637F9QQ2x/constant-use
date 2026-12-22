@@ -58,7 +58,10 @@ All commands are in the `Plugins > Constant Use` menu; the settings are under
   analysis error.
 - **Rendering.** Hex, signed decimal (when the top bit is set), the character
   of a 1- or 2-byte value, the enumeration member or flag combination when the
-  parameter is an enumeration, the string at a pointer (for a value Binary
+  parameter is an enumeration, the Windows predefined registry key
+  (`HKEY_CLASSES_ROOT` to `HKEY_CURRENT_USER_LOCAL_SETTINGS`) of a parameter
+  typed exactly `HKEY`, the pseudo handle (`-1`, `-2`, `-6`) of a parameter
+  typed exactly `HANDLE`, the string at a pointer (for a value Binary
   Ninja knows as a pointer, or any value of a pointer parameter: Binary
   Ninja's string that starts there, else ASCII, UTF-8 or UTF-16LE decoded from
   at most 512 bytes) and the symbol at the address. Loads from read-only data
@@ -192,7 +195,11 @@ address of an import read from the import table), `call-result` and
   Shown per Set, and 4,000,000 members over all rows), 65536 distinct values
   and 1,000,000 set members counted under Values, and 4096 set members per
   row and 262,144 in all written to an export. The report says when a cap
-  was reached.
+  was reached, and its call site, row and distinct value counts then read
+  "at least N"; the log has a warning for each cap. Symbols, strings and
+  enumeration members are looked up for 4096 distinct values (those at the
+  lowest call site addresses); the report notes and logs how many more were
+  not rendered.
 - Without an MLIL call at a call site (analysis skipped or not finished),
   `Function.get_parameter_at` is asked when the instruction there is a call,
   and such rows are marked as coming from it. Binary Ninja also lists jumps to
