@@ -1050,6 +1050,43 @@ def test_trace_value_keeps_rows_found_before_running_out_of_memory(monkeypatch, 
     assert result.truncated and error.__name__ in result.warnings[-1]
 
 
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_a_failed_trace_keeps_the_ruled_out_note_and_reports_progress(monkeypatch, error):
+    oracle = DictOracle()
+    oracle.const("zero", 0)
+    constrained(oracle, "use", "zero", constraint="not-in-set", values=(0,), size=4)
+    one_site(oracle, "use", address=0x2010)
+    one_site(oracle, oracle.const("seven", 7), address=0x2020)
+    one_site(oracle, oracle.const("late", 8), address=0x2030)
+    real = trace_module._Tracer.evaluate
+
+    def evaluate(self, handle):
+        if handle == "late":
+            raise error()
+        return real(self, handle)
+
+    monkeypatch.setattr(trace_module._Tracer, "evaluate", evaluate)
+    progress = []
+    result = trace_parameter(oracle, TARGET, 0, progress=lambda sites, rows: progress.append((sites, rows)))
+    assert [row.fact.value for row in result.rows] == [None, 7]
+    assert result.rows[0].fact.reason.startswith("every value found is ruled out")
+    assert result.truncated and error.__name__ in result.warnings[-1]
+    assert result.notes == ("1 values found by the walk were left out because Binary Ninja's possible values at "
+                            "the use rule them out",)
+    assert progress[-1] == (3, 2)  # the final counts are reported, as for a complete trace
+
+
+def test_a_failed_note_of_a_failed_trace_gives_no_notes(monkeypatch):
+    def exhausted(self):
+        raise MemoryError()
+
+    monkeypatch.setattr(trace_module._Tracer, "notes", exhausted)
+    tracer = trace_module._Tracer(DictOracle(), Limits(), None, None)
+    tracer.ruled_out = 1
+    result = tracer.failed(MemoryError(), [])
+    assert result.notes == () and result.truncated and "MemoryError" in result.warnings[-1]
+
+
 def test_a_failed_copy_of_the_partial_rows_gives_no_rows():
     class Exploding(list):
         def __iter__(self):

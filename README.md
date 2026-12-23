@@ -60,7 +60,7 @@ All commands are in the `Plugins > Constant Use` menu; the settings are under
   of a 1- or 2-byte value, the enumeration member or flag combination when the
   parameter is an enumeration, the Windows predefined registry key
   (`HKEY_CLASSES_ROOT` to `HKEY_CURRENT_USER_LOCAL_SETTINGS`) of a parameter
-  typed exactly `HKEY`, the pseudo handle (`-1`, `-2`, `-6`) of a parameter
+  typed exactly `HKEY`, the pseudo handle (`-1`, `-2`, `-4`, `-5`, `-6`) of a parameter
   typed exactly `HANDLE`, the string at a pointer (for a value Binary
   Ninja knows as a pointer, or any value of a pointer parameter: Binary
   Ninja's string that starts there, else ASCII, UTF-8 or UTF-16LE decoded from

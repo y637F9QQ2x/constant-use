@@ -161,8 +161,9 @@ _HKEY_NAMES = ("HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "
 PSEUDO_HANDLES: Mapping[str, Tuple[Tuple[str, int], ...]] = MappingProxyType({
     # winreg.h: ((HKEY)(ULONG_PTR)((LONG)0x8000000N)), sign-extended to the pointer size
     "HKEY": tuple((name, number - 0x80000000) for number, name in enumerate(_HKEY_NAMES)),
-    # winbase.h / ntpsapi.h pseudo handles: (HANDLE)(LONG_PTR)-N
+    # winbase.h / processthreadsapi.h / ntpsapi.h pseudo handles: (HANDLE)(LONG_PTR)-N
     "HANDLE": (("INVALID_HANDLE_VALUE / current process", -1), ("current thread", -2),
+               ("current process token", -4), ("current thread token", -5),
                ("current thread effective token", -6)),
 })
 """Windows predefined handle values by the exact type text of the parameter (as signed or sign-extended numbers)."""

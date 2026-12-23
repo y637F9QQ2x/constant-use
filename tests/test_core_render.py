@@ -143,9 +143,13 @@ def test_pseudo_handle_text():
     assert pseudo_handle_text("HANDLE", -1 & 0xFFFFFFFFFFFFFFFF) == "INVALID_HANDLE_VALUE / current process"
     assert pseudo_handle_text("HANDLE", 0xFFFFFFFE, 4) == "current thread"
     assert pseudo_handle_text("HANDLE", 0) is None
+    assert pseudo_handle_text("HANDLE", -4 & 0xFFFFFFFFFFFFFFFF) == "current process token"
+    assert pseudo_handle_text("HANDLE", 0xFFFFFFFB, 4) == "current thread token"
+    assert pseudo_handle_text("HANDLE", -6 & 0xFFFFFFFFFFFFFFFF) == "current thread effective token"
+    assert pseudo_handle_text("HANDLE", -3 & 0xFFFFFFFFFFFFFFFF) is None
     assert pseudo_handle_text("hkey", 0xFFFFFFFF80000000) is None
     assert pseudo_handle_text(None, 0xFFFFFFFF80000000) is None
     assert pseudo_handle_text("HKEY", "0x80000000") is None
-    assert len(PSEUDO_HANDLES["HKEY"]) == 8 and len(PSEUDO_HANDLES["HANDLE"]) == 3
+    assert len(PSEUDO_HANDLES["HKEY"]) == 8 and len(PSEUDO_HANDLES["HANDLE"]) == 5
     with pytest.raises(TypeError):
         PSEUDO_HANDLES["X"] = ()  # type: ignore[index]

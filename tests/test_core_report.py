@@ -147,6 +147,17 @@ def test_result_notes_and_uncounted_values_are_shown():
     assert "2 values were not counted under Values" in text and view.uncounted == 0
 
 
+def test_capped_distinct_values_of_a_complete_trace_are_a_lower_bound():
+    many = result([row(0x10 + i, Fact("constant", value=i, size=4)) for i in range(3)])
+    text = markdown_report(TARGET, PARAM, many, view=overview(many.rows, 64, max_groups=1))
+    assert "- **Distinct values:** at least 1\n" in text
+    assert "- **Call sites visited:** at least" not in text and "or more addresses" not in text
+    plain = plaintext_report(TARGET, PARAM, many, view=overview(many.rows, 64, max_groups=1))
+    assert "Distinct values: at least 1\n" in plain
+    exact = markdown_report(TARGET, PARAM, many, view=overview(many.rows, 64))
+    assert "- **Distinct values:** 3\n" in exact
+
+
 def test_a_given_overview_is_used_as_it_is():
     data = sample()
     view = overview(data.rows)

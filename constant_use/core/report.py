@@ -103,7 +103,8 @@ def _header(target: Target, param: ParamInfo, result: TraceResult, options: Repo
         ("Wrapper levels", f"{options.max_depth} (deepest used: {summary.max_depth_used})"),
         ("Call sites visited", f"{least}{result.sites_visited}"),
         ("Rows", f"{least}{summary.rows} at {summary.call_sites}{' or more' if least else ''} addresses"),
-        ("Distinct values", f"{least}{len(view.groups)}"),
+        # Values past the aggregation caps were not counted, so the count is a lower bound then too.
+        ("Distinct values", f"{'at least ' if least or view.uncounted else ''}{len(view.groups)}"),
         ("Resolved", f"{summary.resolved} of {summary.rows} rows ({summary.resolved_ratio * 100:.0f}%)"),
     ]
     shown = options.max_set_values

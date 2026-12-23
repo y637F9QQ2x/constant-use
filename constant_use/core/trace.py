@@ -925,24 +925,32 @@ class _Tracer:
                 out.append(made)
         return out, deps
 
+    def notes(self) -> Tuple[str, ...]:
+        """The notes of the result: how many values the use-site constraints left out."""
+        if not self.ruled_out:
+            return ()
+        return (f"{self.ruled_out} values found by the walk were left out because Binary Ninja's possible "
+                "values at the use rule them out",)
+
     def result(self, rows: List[Row]) -> TraceResult:
         self.report()
-        notes: Tuple[str, ...] = ()
-        if self.ruled_out:
-            notes = (f"{self.ruled_out} values found by the walk were left out because Binary Ninja's possible "
-                     "values at the use rule them out",)
         return TraceResult(tuple(rows), self.sites, self.nodes, self.cancelled, self.truncated, tuple(self.warnings),
-                           notes)
+                           self.notes())
 
     def failed(self, exc: BaseException, rows: List[Row]) -> TraceResult:
-        """The result of a trace that ran out of memory or stack: the rows found until then, and a warning that
-        says so (when even the copy of the rows fails, no rows)."""
+        """The result of a trace that ran out of memory or stack: the rows found until then, the notes, and a
+        warning that says so (when even the copy of the rows fails, no rows; when the notes fail, none)."""
         self.warn(f"the trace stopped: {type(exc).__name__} (lower the limits and run it again)")
         try:
             kept = tuple(rows)
         except MemoryError:
             kept = ()
-        return TraceResult(kept, self.sites, self.nodes, self.cancelled, True, tuple(self.warnings))
+        try:
+            notes = self.notes()
+        except MemoryError:
+            notes = ()
+        self.report()  # swallows any error of the progress callback (MemoryError included)
+        return TraceResult(kept, self.sites, self.nodes, self.cancelled, True, tuple(self.warnings), notes)
 
 
 def _distinct(items: List[Item]) -> List[Item]:
