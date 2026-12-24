@@ -1,8 +1,8 @@
 """Seeded fuzzing of every parser and renderer (at least 2000 mutations each).
 
-Each test also checks a CPU-time bound of 30 seconds, which only catches an
-algorithmic regression (a hang or a loop proportional to a value); there is no
-wall-clock assertion.
+With CONSTANT_USE_PERF set, each test also checks a CPU-time bound of 30
+seconds, which only catches an algorithmic regression (a hang or a loop
+proportional to a value); there is no wall-clock assertion.
 """
 
 from __future__ import annotations

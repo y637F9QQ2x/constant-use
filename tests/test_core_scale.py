@@ -1,7 +1,8 @@
 """Work and memory at scale: large value sets, many rows, wide phi joins.
 
-Each test has a CPU bound of 30 seconds (it only catches an algorithmic
-regression) and, where memory was the problem, a ``tracemalloc`` bound.
+With CONSTANT_USE_PERF set, each test has a CPU bound of 30 seconds (it only
+catches an algorithmic regression). Where memory was the problem, a
+``tracemalloc`` bound is always checked.
 """
 
 from __future__ import annotations

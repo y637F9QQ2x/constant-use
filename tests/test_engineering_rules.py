@@ -305,8 +305,8 @@ def test_text_files_are_utf8_lf_without_bom():
                 raw.decode("utf-8")
 
 
-#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
-#: spelled in pieces so that this file does not match itself.
+#: Signs of a machine's paths (home directories, user profiles, the development machine) that no shipped file may
+#: contain; spelled in pieces so that this file does not match itself.
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
                                          (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
                                          (b":\\To", b"ols")))
