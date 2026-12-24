@@ -88,18 +88,18 @@ Each value that could not be traced carries one of these reasons:
 ### Rendering
 
 Each value is shown in hex, and in signed decimal when its top bit is set. A 1-
-or 2-byte value also shows its character, and a parameter of an enumeration
-type shows the enumeration member or flag combination. A parameter typed
-exactly `HKEY` shows the Windows predefined registry key (`HKEY_CLASSES_ROOT`
-to `HKEY_CURRENT_USER_LOCAL_SETTINGS`), and one typed exactly `HANDLE` shows
-the pseudo handle (`-1`, `-2`, `-4`, `-5`, `-6`).
+or 2-byte value also shows its character. A value of an enumeration parameter
+is shown as its member or flag combination; a value of a parameter typed
+exactly `HKEY` as the Windows predefined registry key (`HKEY_CLASSES_ROOT` to
+`HKEY_CURRENT_USER_LOCAL_SETTINGS`), and a value of one typed exactly `HANDLE`
+as the pseudo handle (`-1`, `-2`, `-4`, `-5`, `-6`).
 
 For a value Binary Ninja knows as a pointer, or any value of a pointer
-parameter, the report shows the string at that address: Binary Ninja's string
-that starts there, else ASCII, UTF-8 or UTF-16LE decoded from at most 512
-bytes. The symbol at the address is shown too. Loads from read-only data are
-shown as constants with their address; a value read from the import table is
-shown as the address of that import.
+parameter, the string at that address is shown: Binary Ninja's string that
+starts there, else ASCII, UTF-8 or UTF-16LE decoded from at most 512 bytes. Any
+value that is a valid address in the view also shows the symbol at that
+address. Loads from read-only data are shown as constants with their address; a
+value read from the import table is shown as the address of that import.
 
 ### Distinct values
 
